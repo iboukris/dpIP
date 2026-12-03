@@ -813,13 +813,15 @@ static void test_icmp_error_rate_limit(void)
 	ip_icmp_error_rate_set(ICMP_ERROR_RATE);	/* a full bucket for the next suite */
 }
 
-/* RFC 8201: a Packet Too Big lowers the path MTU; one below the IPv6
-   minimum, or above the current estimate, changes nothing. */
+/* RFC 8201: a Packet Too Big lowers the path MTU and later datagrams to
+   that destination are fragmented to it; one below the IPv6 minimum, or
+   above the current estimate, changes nothing. */
 static void test_icmp6_packet_too_big(void)
 {
+	static char data[2000];
 	struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_V6);
 	struct rte_mbuf *m, *sent;
-	int i;
+	int frags = 0, i;
 
 	/* sending through ND makes the destination cache entry a PTB needs */
 	m = test_udp_packet(&tn.ip6, 9, &peer6, 9, "x", 1);
@@ -843,6 +845,16 @@ static void test_icmp6_packet_too_big(void)
 	TEST_ASSERT_EQ(nd6_get_destination_mtu(ip_2_ip6(&peer6), &tn.netif), 1400, "never raised");
 	rte_pktmbuf_free(sent);
 	test_netif_drop_tx(&tn);
+
+	m = test_mbuf_chain(data, sizeof(data));
+	TEST_ASSERT_EQ(udp_sendto(pcb, m, &peer6, 9), ERR_OK, "send 2000 bytes");
+	rte_pktmbuf_free(m);
+	while ((sent = test_netif_pop_tx(&tn)) != NULL) {
+		frags++;
+		TEST_ASSERT(rte_pktmbuf_pkt_len(sent) <= 1400, "fragment fits the path MTU");
+		rte_pktmbuf_free(sent);
+	}
+	TEST_ASSERT_EQ(frags, 2, "two fragments");
 
 	/* RFC 8201 5.3: the estimate is tried again after a while, so one
 	   forged message does not pin the destination at a small MTU */
@@ -1278,8 +1290,8 @@ static struct rte_mbuf *fragment_of(const struct rte_mbuf *p, u16_t off, u16_t l
 }
 
 /* RFC 6980 5: a neighbour discovery message that comes with a Fragment
-   header is ignored: fragmented, an advertisement gets past the RA-Guard
-   of a switch. */
+   header is ignored, alone behind it or reassembled: fragmented, an
+   advertisement gets past the RA-Guard of a switch. */
 static void test_icmp6_nd_fragmented_ignored(void)
 {
 	/* a source link-layer address, then an on-link prefix */
@@ -1307,6 +1319,13 @@ static void test_icmp6_nd_fragmented_ignored(void)
 	next_hop(&onlink);
 	TEST_ASSERT(neighbor(&onlink) == NULL, "nor prefix");
 	TEST_ASSERT_EQ(dpip_stats.icmp6.drop, drop + 1, "dropped");
+
+	test_ip_input(&tn, fragment_of(ra, 0, 24, 1));
+	test_ip_input(&tn, fragment_of(ra, 24, len - 24, 0));
+	TEST_ASSERT(neighbor(&router) == NULL, "in two fragments: no router");
+	next_hop(&onlink);
+	TEST_ASSERT(neighbor(&onlink) == NULL, "nor prefix");
+	TEST_ASSERT_EQ(dpip_stats.icmp6.drop, drop + 2, "dropped once reassembled");
 
 	m = solicitation(&peer6, &tn.ip6, opts, 8);
 	test_ip_input(&tn, fragment_of(m, 0, sizeof(struct ns_header) + 8, 0));

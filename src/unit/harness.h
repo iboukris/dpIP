@@ -25,6 +25,7 @@
 #include "dpip/prot/ip4.h"
 #include "dpip/prot/tcp.h"
 #include "dpip/inet_chksum.h"
+#include "dpip/ip_frag.h"
 #include "dpip/ip6.h"
 #include "dpip/ethernet.h"
 #include "dpip/prot/ip6.h"

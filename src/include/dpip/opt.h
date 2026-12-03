@@ -19,11 +19,15 @@
 #define ARP_TABLE_SIZE                  64
 /* Seconds a dynamic entry stays valid. */
 #define ARP_MAXAGE                      300
-/* Packets queued per entry while it resolves. */
+/* Packets queued per entry while it resolves: every fragment of a
+   datagram (RTE_LIBRTE_IP_FRAG_MAX_FRAG). */
 #define ARP_QUEUE_LEN                   8
 
 /* ---- IP -------------------------------------------------------------- */
 
+/* Reassembly: partial datagrams kept (each up to 8 fragments) and for how long. */
+#define IP_REASS_MAX_ENTRIES            256
+#define IP_REASS_MAXAGE                 15
 /* ICMP/ICMPv6 error messages originated per second, per instance (token
    bucket, burst of the same size): RFC 4443 2.4(f), RFC 1812 4.3.2.8. */
 #define ICMP_ERROR_RATE                 100

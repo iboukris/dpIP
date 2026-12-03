@@ -49,6 +49,7 @@
 #include "dpip/priv/tcp_priv.h"
 #include "dpip/stats.h"
 #include "dpip/prot/udp.h"
+#include "dpip/ip_frag.h"
 
 #include <string.h>
 
@@ -269,11 +270,13 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		rte_pktmbuf_free(p);
 		return ERR_OK;
 	}
-	/* no reassembly: a fragment is nobody's */
+	/* fragments are reassembled before delivery */
 	if ((IPH_OFFSET(iphdr) & RTE_BE16(DPIP_IP_OFFMASK | DPIP_IP_MF)) != 0) {
-		IP_STATS_INC(ip.drop);
-		rte_pktmbuf_free(p);
-		return ERR_OK;
+		p = ip4_reass(p);
+		if (p == NULL)
+			return ERR_OK;	/* stored, or dropped */
+		iphdr = rte_pktmbuf_mtod(p, struct ip_hdr *);
+		iphdr_hlen = IPH_HL_BYTES(iphdr);
 	}
 
 	/* send to upper layers */
@@ -376,6 +379,7 @@ ip4_output_if_src(struct rte_mbuf *p, const ip4_addr_t *src,
 {
 	struct ip_hdr *iphdr;
 	ip4_addr_t dest_addr;
+	int frag;
 
 	DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
 
@@ -439,10 +443,10 @@ ip4_output_if_src(struct rte_mbuf *p, const ip4_addr_t *src,
 		    ("ip4_output_if: %c%c%" U16_F "\n", netif->name[0],
 		     netif->name[1], (u16_t) netif->num));
 
-	/* no fragmentation: what the link cannot carry is refused */
-	if (netif->mtu && rte_pktmbuf_pkt_len(p) > netif->mtu)
-		return ERR_VAL;
-	ip_tx_cksum_prepare(netif, p, IPH_HL_BYTES(iphdr), 0, 0);
+	frag = netif->mtu && rte_pktmbuf_pkt_len(p) > netif->mtu;
+	ip_tx_cksum_prepare(netif, p, IPH_HL_BYTES(iphdr), 0, frag);
+	if (frag)
+		return ip4_frag_output(netif, p, dest);
 	DPIP_DEBUGF(IP_DEBUG, ("ip4_output_if: call netif->output()\n"));
 	return netif->output(netif, p, dest);
 }

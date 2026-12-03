@@ -143,3 +143,25 @@ def test_directed_broadcast(udp_backend):
     assert s.recvfrom(2048)[0] == b"everyone"
     s.close()
 
+
+def test_fragment_garbage():
+    """Never-completed, overlapping and oversized fragments, then a
+    datagram that does reassemble."""
+    rng = random.Random(7)
+    for i in range(100):
+        pkt = dpip.ipv4_packet(17, rng.randbytes(rng.randint(0, 3000)), ident=i)
+        frags = dpip.ipv4_fragments(pkt)
+        rng.shuffle(frags)
+        for f in frags[: rng.randint(0, len(frags))]:   # usually incomplete
+            dpip.send_raw(f)
+    for i in range(100, 150):
+        # pieces that overlap, repeat and disagree about where the end is
+        for _ in range(rng.randint(2, 6)):
+            dpip.send_frame(dpip.ipv4_fragment(17, rng.randbytes(8 * rng.randint(1, 100)),
+                                               8 * rng.randint(0, 60), rng.random() < 0.7, i))
+    for i in range(150, 170):
+        # ends past what an IPv4 datagram can hold (65535 bytes)
+        dpip.send_frame(dpip.ipv4_fragment(17, rng.randbytes(64), 0, True, i))
+        dpip.send_frame(dpip.ipv4_fragment(17, rng.randbytes(1400), 65528, False, i))
+    dpip.tcp_echo(dpip.DPIP_V4, b"still serving")
+    dpip.ping(dpip.CLIENT1_V4, dpip.DPIP_V4, size=3000)

@@ -13,6 +13,7 @@
 #include "dpip/priv/tcp_priv.h"
 #include "dpip/etharp.h"
 #include "dpip/nd6.h"
+#include "dpip/ip_frag.h"
 
 #include <rte_cycles.h>
 
@@ -148,6 +149,7 @@ static __thread struct cyclic_timer {
 	{ TCP_TMR_INTERVAL, tcp_tmr, { .fn = NULL } },
 	{ ARP_TMR_INTERVAL, etharp_tmr, { .fn = NULL } },
 	{ ND6_TMR_INTERVAL, nd6_tmr, { .fn = NULL } },
+	{ 1000, ip_frag_tmr, { .fn = NULL } },
 };
 
 static void cyclic_timer_fired(void *arg)

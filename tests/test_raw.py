@@ -11,6 +11,8 @@ import dpip
 @pytest.mark.parametrize("size", [
     pytest.param(13, id="13B"),
     pytest.param(1000, id="1000B"),
+    pytest.param(3000, id="3000B"),
+    pytest.param(9000, id="9000B"),
 ])
 def test_raw_echo(size):
     payload = os.urandom(size)

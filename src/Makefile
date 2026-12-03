@@ -6,6 +6,7 @@ DPIP_CORE_SRCS = \
 	src/core/inet_chksum.c \
 	src/core/init.c \
 	src/core/ip.c \
+	src/core/ip_frag.c \
 	src/core/ipv4/etharp.c \
 	src/core/ipv4/icmp.c \
 	src/core/ipv4/ip4_addr.c \

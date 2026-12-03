@@ -38,6 +38,12 @@ TAP = "dpip0"
 TEMP = os.environ.get("TESTDIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp"))
 
 
+def max_datagram(host):
+    """Largest UDP payload that gets through: DPDK reassembles at most 8
+    fragments of a 1500-byte MTU (1480 bytes of data each for IPv4, 1448
+    for IPv6)."""
+    return 8 * (1448 if ":" in host else 1480) - 8
+
 K, M = 1024, 1024 * 1024
 
 
@@ -228,6 +234,28 @@ def l4_checksum(proto, payload, src, dst):
     if proto == 17 and ck == 0:
         ck = 0xffff
     return body[:off] + struct.pack("!H", ck) + body[off + 2:]
+
+
+def ipv4_fragment(proto, chunk, offset, more, ident, src=CLIENT1_V4, dst=DPIP_V4):
+    """One IPv4 fragment carrying chunk at byte offset (a multiple of 8)."""
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(chunk), ident,
+                      (0x2000 if more else 0) | (offset // 8), 64, proto, 0,
+                      socket.inet_aton(src), socket.inet_aton(dst))
+    return hdr[:10] + struct.pack("!H", ip_checksum(hdr)) + hdr[12:] + chunk
+
+
+def ipv4_fragments(packet, mtu=1500):
+    """Cut an IPv4 packet (no options) into fragments that fit the MTU."""
+    hdr, payload = packet[:20], packet[20:]
+    step = (mtu - 20) // 8 * 8
+    out = []
+    for off in range(0, len(payload), step):
+        chunk = payload[off:off + step]
+        more = off + step < len(payload)
+        flags = (0x2000 if more else 0) | (off // 8)
+        h = hdr[:2] + struct.pack("!H", 20 + len(chunk)) + hdr[4:6] + struct.pack("!H", flags) + hdr[8:10] + b"\0\0" + hdr[12:]
+        out.append(h[:10] + struct.pack("!H", ip_checksum(h)) + h[12:] + chunk)
+    return out
 
 
 def ipv6_packet(nexthdr, payload, src=CLIENT1_V6, dst=DPIP_V6, hops=64):

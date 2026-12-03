@@ -53,6 +53,7 @@
 #include "dpip/nd6.h"
 #include "dpip/debug.h"
 #include "dpip/stats.h"
+#include "dpip/ip_frag.h"
 
 
 /**
@@ -677,10 +678,27 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 					rte_pktmbuf_adj(p, hlen);
 					break;
 				}
-				/* no reassembly: a fragment is nobody's */
-				rte_pktmbuf_free(p);
-				IP6_STATS_INC(ip6.drop);
-				goto ip6_input_cleanup;
+				/* Reassemble.  Only a fragment header directly
+				   after the base header is supported (as in
+				   DPDK); anything else is dropped. */
+				if (hlen_tot - hlen != IP6_HLEN) {
+					rte_pktmbuf_free(p);
+					IP6_STATS_INC(ip6.opterr);
+					IP6_STATS_INC(ip6.drop);
+					goto ip6_input_cleanup;
+				}
+				rte_pktmbuf_prepend(p, IP6_HLEN);
+				p = ip6_reass(p);
+				if (p == NULL)
+					goto ip6_input_cleanup;	/* stored, or dropped */
+				/* restart on the reassembled datagram: fragment
+				   header gone, next header patched into the base */
+				ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
+				ip_data.current_ip6_header = ip6hdr;
+				nexth = &IP6H_NEXTH(ip6hdr);
+				hlen = hlen_tot = IP6_HLEN;
+				rte_pktmbuf_adj(p, IP6_HLEN);
+				continue;
 			}
 		default:
 			goto options_done;
@@ -893,11 +911,15 @@ ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t *src,
 
 
 	if (netif->mtu) {
-		/* no fragmentation: what the path cannot carry is refused */
-		if (rte_pktmbuf_pkt_len(p) > nd6_get_destination_mtu(dest, netif))
-			return ERR_VAL;
+		u16_t mtu = nd6_get_destination_mtu(dest, netif);
+		int frag = rte_pktmbuf_pkt_len(p) > mtu;
+
+		ip_tx_cksum_prepare(netif, p, IP6_HLEN, 1, frag);
+		if (frag)
+			return ip6_frag_output(netif, p, dest, mtu);
+	} else {
+		ip_tx_cksum_prepare(netif, p, IP6_HLEN, 1, 0);
 	}
-	ip_tx_cksum_prepare(netif, p, IP6_HLEN, 1, 0);
 	DPIP_DEBUGF(IP6_DEBUG, ("netif->output_ip6()\n"));
 	return netif->output_ip6(netif, p, dest);
 }

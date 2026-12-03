@@ -17,6 +17,7 @@
 #include "dpip/nd6.h"
 #include "dpip/udp.h"
 #include "dpip/raw.h"
+#include "dpip/ip_frag.h"
 
 RTE_LOG_REGISTER(dpip_logtype, dpip, NOTICE);
 
@@ -47,12 +48,16 @@ int dpip_init(const struct dpip_config *config)
 	tcp_init();
 	udp_init();
 	raw_init();
+	err = ip_frag_init();
+	if (err != 0)
+		goto fail;
 	err = sys_timeouts_init();
 	if (err != 0)
 		goto fail;
 	return 0;
 fail:
 	tcp_fini();
+	ip_frag_fini();
 	dpip_pktmbuf_pool = NULL;
 	return err;
 }
@@ -65,6 +70,7 @@ void dpip_fini(void)
 	raw_fini();
 	while (netif_list != NULL)
 		netif_remove(netif_list);
+	ip_frag_fini();
 	sys_timeouts_fini();
 	dpip_pktmbuf_pool = NULL;
 }

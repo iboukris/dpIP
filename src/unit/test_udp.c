@@ -306,16 +306,41 @@ static void test_udp_link_local(void)
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 
+/* The UDP checksum of a whole datagram, from scratch (0xffff for 0). */
+static u16_t udp_cksum(const ip_addr_t *src, const ip_addr_t *dst,
+		       const struct rte_udp_hdr *uh, const void *payload, u16_t len)
+{
+	struct rte_udp_hdr h = *uh;
+	u32_t sum;
+	u16_t c;
+
+	h.dgram_cksum = 0;
+	sum = rte_raw_cksum(&h, sizeof(h)) + rte_raw_cksum(payload, len);
+	sum += rte_cpu_to_be_16(IP_PROTO_UDP) + rte_cpu_to_be_16(UDP_HLEN + len);
+	if (IP_IS_V6(src))
+		sum += rte_raw_cksum(ip_2_ip6(src)->addr, 16) +
+		       rte_raw_cksum(ip_2_ip6(dst)->addr, 16);
+	else
+		sum += rte_raw_cksum(&ip_2_ip4(src)->addr, 4) +
+		       rte_raw_cksum(&ip_2_ip4(dst)->addr, 4);
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	c = (u16_t)~sum;
+	return c ? c : 0xffff;
+}
+
 /* TX checksum offload: with the netif's GEN bits clear the datagram is
    marked for the device (flags, lengths, the pseudo-header sum in the
-   checksum field). */
-static void tx_offload(const ip_addr_t *peer)
+   checksum field); one that must be fragmented is summed in software. */
+static void tx_offload(const ip_addr_t *peer, const ip_addr_t *local)
 {
+	static u8_t big[3000];
 	struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
 	u16_t hlen = IP_IS_V6(peer) ? IP6_HLEN : IP_HLEN;
 	u16_t flags = tn.netif.chksum_flags;
 	struct rte_mbuf *p, *m;
 	struct rte_udp_hdr *uh;
+	unsigned i;
 
 	udp_bind(pcb, IP_ANY_TYPE, LOCAL_PORT);
 	tn.netif.chksum_flags &= ~(NETIF_CHECKSUM_GEN_IP | NETIF_CHECKSUM_GEN_UDP);
@@ -339,6 +364,26 @@ static void tx_offload(const ip_addr_t *peer)
 		       "pseudo-header sum for the device to finish");
 	rte_pktmbuf_free(m);
 
+	/* a chain whose segment boundary falls at an odd offset (DPDK's own
+	   chain checksum gets that wrong) */
+	for (i = 0; i < sizeof(big); i++)
+		big[i] = (u8_t)(i * 7 + 3);
+	p = pbuf_alloc(101);
+	memcpy(rte_pktmbuf_mtod(p, void *), big, 101);
+	rte_pktmbuf_chain(p, test_mbuf_chain(big + 101, sizeof(big) - 101));
+	TEST_ASSERT_EQ(udp_sendto(pcb, p, peer, PEER_PORT), ERR_OK, "sendto, fragmented");
+	rte_pktmbuf_free(p);
+	m = test_netif_pop_tx(&tn);
+	TEST_ASSERT(m != NULL, "first fragment sent");
+	TEST_ASSERT_EQ(tn.last_ol_flags & RTE_MBUF_F_TX_L4_MASK, 0, "no device sums across fragments");
+	/* the first fragment carries the UDP header (after the fragment
+	   header over IPv6) with the whole datagram's checksum */
+	uh = rte_pktmbuf_mtod_offset(m, struct rte_udp_hdr *, hlen + (IP_IS_V6(peer) ? 8 : 0));
+	TEST_ASSERT_EQ(uh->dgram_cksum, udp_cksum(local, peer, uh, big, sizeof(big)),
+		       "summed in software over the whole datagram");
+	rte_pktmbuf_free(m);
+	test_netif_drop_tx(&tn);
+
 	tn.netif.chksum_flags = flags;
 	tn.capture = 0;
 	udp_remove(pcb);
@@ -346,12 +391,12 @@ static void tx_offload(const ip_addr_t *peer)
 
 static void test_udp_tx_offload_ipv4(void)
 {
-	tx_offload(&peer4);
+	tx_offload(&peer4, &tn.ip);
 }
 
 static void test_udp_tx_offload_ipv6(void)
 {
-	tx_offload(&peer6);
+	tx_offload(&peer6, &tn.ip6);
 }
 
 /* A NIC that parses tunnels reports the inner headers' checksums in

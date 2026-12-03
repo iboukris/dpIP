@@ -179,6 +179,39 @@ static void test_etharp_resolve_queued_packet(void)
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 
+/* Every fragment of a datagram waits on the entry, not only the last few. */
+static void test_etharp_queue_holds_fragments(void)
+{
+	static u8_t data[8000];
+	struct udp_pcb *upcb = udp_new();
+	unsigned before = harness_mbufs_in_use();
+	ip_addr_t dst;
+	struct rte_mbuf *p, *m;
+	u32_t bytes = 0;
+	int sent = 0;
+
+	test_ipaddr(&dst, "192.168.0.79");
+	p = test_mbuf_chain(data, sizeof(data));
+	TEST_ASSERT_EQ(udp_sendto(upcb, p, &dst, 9), ERR_OK, "udp_sendto queued");
+	rte_pktmbuf_free(p);
+	m = test_netif_pop_tx(&tn);
+	TEST_ASSERT(m != NULL && captured_arp(m, NULL) == RTE_ARP_OP_REQUEST, "ARP request");
+	rte_pktmbuf_free(m);
+	TEST_ASSERT(test_netif_pop_tx(&tn) == NULL, "fragments not sent yet");
+
+	inject_arp_reply("192.168.0.79");
+	while ((m = test_netif_pop_tx(&tn)) != NULL) {
+		TEST_ASSERT_EQ(captured_arp(m, NULL), -1, "a fragment");
+		bytes += rte_pktmbuf_pkt_len(m) - RTE_ETHER_HDR_LEN - IP_HLEN;
+		sent++;
+		rte_pktmbuf_free(m);
+	}
+	TEST_ASSERT_EQ(sent, 6, "all six fragments sent");
+	TEST_ASSERT_EQ(bytes, UDP_HLEN + sizeof(data), "the whole datagram");
+	udp_remove(upcb);
+	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
+}
+
 /* Check a captured ARP frame: from our addresses to the peer's MAC. */
 static void check_arp_from_us(struct rte_mbuf *m, int op,
 			      const struct rte_ether_addr *tha, u32_t tip)
@@ -315,6 +348,7 @@ void test_etharp(void)
 	RUN_TEST(test_etharp_table_fill_and_expire);
 	RUN_TEST(test_etharp_full_table_keeps_stable);
 	RUN_TEST(test_etharp_resolve_queued_packet);
+	RUN_TEST(test_etharp_queue_holds_fragments);
 	RUN_TEST(test_etharp_reply_and_unicast_refresh);
 	RUN_TEST(test_etharp_split_header_dropped);
 	RUN_TEST(test_etharp_netif_down);

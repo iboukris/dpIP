@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/* Arm the stack's periodic timers (TCP, ARP, ND6) on the
+/* Arm the stack's periodic timers (TCP, ARP, ND6, reassembly) on the
    calling lcore; called by dpip_init().  sys_timeouts_fini() cancels every
    pending timer, the application's too. */
 int sys_timeouts_init(void);

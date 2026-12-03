@@ -1,4 +1,5 @@
-"""UDP proxy: datagrams client -> dpip -> backend echo -> dpip -> client."""
+"""UDP proxy: datagrams client -> dpip -> backend echo -> dpip -> client,
+including datagrams that cross each leg in fragments."""
 
 import os
 import socket
@@ -11,9 +12,12 @@ import dpip
 @pytest.mark.parametrize("size", [
     pytest.param(16, id="16B"),
     pytest.param(1400, id="1400B"),
+    pytest.param(3000, id="3000B"),
+    pytest.param(9000, id="9000B"),
+    pytest.param(None, id="max"),
 ])
 def test_udp_proxy(udp_backend, any_host, size):
-    data = os.urandom(size)
+    data = os.urandom(size or dpip.max_datagram(any_host))
     assert dpip.udp_roundtrip(any_host, dpip.UDP_PROXY_PORT, data) == data
 
 
