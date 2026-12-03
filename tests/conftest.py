@@ -122,3 +122,25 @@ def netem():
     yield apply
     if applied:
         dpip.run(["tc", "qdisc", "del", "dev", dpip.TAP, "root"], check=False)
+
+
+@pytest.fixture
+def netem_tx():
+    """netem on what dpip sends, for its congestion control and loss
+    recovery: the TAP's ingress goes through ifb0 (run.sh), netem there.
+    netem_tx("loss 1% delay 10ms").  The TAP PMD owns the ingress qdisc,
+    so only a filter of ours is added to it and removed."""
+    applied = []
+
+    def apply(rule):
+        if not applied:
+            dpip.run(["tc", "filter", "add", "dev", dpip.TAP, "ingress", "pref", "1",
+                      "protocol", "all", "u32", "match", "u32", "0", "0",
+                      "action", "mirred", "egress", "redirect", "dev", "ifb0"])
+        dpip.run(["tc", "qdisc", "replace", "dev", "ifb0", "root", "netem"] + rule.split())
+        applied.append(rule)
+
+    yield apply
+    if applied:
+        dpip.run(["tc", "filter", "del", "dev", dpip.TAP, "ingress", "pref", "1"], check=False)
+        dpip.run(["tc", "qdisc", "del", "dev", "ifb0", "root"], check=False)

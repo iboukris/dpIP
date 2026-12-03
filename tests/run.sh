@@ -3,8 +3,10 @@
 # packet capture, pytest.  Needs no root: re-execs under unshare.
 #
 #   bash tests/run.sh            # everything
-#   bash tests/run.sh -k echo    # extra args go to pytest
+#   bash tests/run.sh -k netem   # extra args go to pytest
 #
+# DPIP_TCP_CC picks dpip_app's congestion control; DPIP_TEST_SACK=0 turns
+# SACK off on the kernel side, so dpip runs NewReno instead of RACK-TLP;
 # DPIP_CKSUM_OFFLOAD=0 has the stack compute and verify every checksum;
 # DPIP_LCORE is the core dpip_app polls on (default 1).
 set -e
@@ -75,6 +77,11 @@ ip -6 addr add dev $TAP.100 fc00:100::2/64 nodad
 ip link set $TAP.100 up
 # forwarding tests hairpin packets through dpip back to us
 sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.$TAP.rp_filter=0
+sysctl -q -w net.ipv4.tcp_sack="${DPIP_TEST_SACK:-1}"
+# what dpip sends can be impaired too: the netem_tx fixture redirects the
+# TAP's ingress through ifb0 and puts netem there
+ip link add ifb0 type ifb
+ip link set ifb0 up
 
 # -Z root: inside the user namespace tcpdump cannot drop to its own user.
 tcpdump -Z root -i $TAP -s 256 -U -w "$TESTDIR/$TAP.pcap" >/dev/null 2>&1 &

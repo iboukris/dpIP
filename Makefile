@@ -61,6 +61,13 @@ $(PROG): $(EXAMPLE_OBJS) $(LIB)
 $(UNIT_BIN): $(UNIT_OBJS) $(LIB)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# The whole suite runs with the default congestion control (cubic); the
+# stress tests (dpip sending and receiving under netem) run again under
+# each of these, and once with SACK off on the kernel side (NewReno) and
+# the checksums computed by the stack instead of the TAP PMD.
+STRESS_CCS = reno bbr
+STRESS = -m "netem or cc"
+
 .PHONY: test
 test: all
 	@if [ -d $(TOP)/tests/temp3 ]; then rm -rf $(TOP)/tests/temp3; fi; \
@@ -71,6 +78,14 @@ test: all
 	$(UNIT_BIN) --no-pci --no-huge --no-shconf -l 0,1 --log-level=dpip:debug \
 		2> $(TOP)/tests/temp/unit-tests.log
 	@BUILD=$(BUILD) bash $(TOP)/tests/run.sh
+	@for cc in $(STRESS_CCS); do \
+		echo "== stress tests, congestion control $$cc =="; \
+		BUILD=$(BUILD) DPIP_TCP_CC=$$cc TESTDIR=$(TOP)/tests/temp/$$cc \
+			bash $(TOP)/tests/run.sh $(STRESS) || exit 1; \
+	done
+	@echo "== stress tests, no SACK, checksums in software =="
+	@BUILD=$(BUILD) DPIP_TEST_SACK=0 DPIP_CKSUM_OFFLOAD=0 TESTDIR=$(TOP)/tests/temp/nosack \
+		bash $(TOP)/tests/run.sh $(STRESS)
 
 # make install BUILD=release [PREFIX=/usr/local] [DESTDIR=]: the library,
 # its headers and a pkg-config file.  Not the default build's library:

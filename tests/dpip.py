@@ -158,6 +158,18 @@ def http_connect(host, timeout=120):
     return s
 
 
+def tcp_info(s):
+    """dpip's tcp_get_info() for the connection s is (GET /tcpinfo):
+    a dict of name -> int, the algorithm's name under "cc"."""
+    status, _, body = http_request(s, "/tcpinfo")
+    assert status.startswith("HTTP/1.1 200"), status
+    info = {}
+    for line in body.decode().splitlines():
+        k, _, v = line.partition(" ")
+        info[k] = v if k == "cc" else int(v)
+    return info
+
+
 def http_request(s, path="/", rng=None):
     """One GET on a connected socket, kept alive: (status_line, headers, body)."""
     req = f"GET {path} HTTP/1.1\r\nHost: dpip\r\n"
