@@ -1541,6 +1541,41 @@ static void test_icmp6_neighbor_cache_full(void)
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 
+/* RFC 6583: once half of a full neighbor cache is being resolved, a new
+   entry takes one of those, so a scan of the prefix cannot push out every
+   neighbor that is known. */
+static void test_icmp6_neighbor_cache_scan(void)
+{
+	static const u8_t sllao[8] = { ND6_OPTION_TYPE_SOURCE_LLADDR, 1, 2, 0, 0, 0, 0, 0xa };
+	unsigned before = harness_mbufs_in_use();
+	ip_addr_t known[DPIP_ND6_NUM_NEIGHBORS], scanned;
+	int i, left = 0, resolving = 0;
+	char s[32];
+
+	nd6_cleanup_netif(&tn.netif);
+	for (i = 0; i < DPIP_ND6_NUM_NEIGHBORS; i++) {
+		snprintf(s, sizeof(s), "fc00:5::%x", 0x200 + i);
+		test_ipaddr(&known[i], s);
+		test_ip_input(&tn, solicitation(&known[i], &tn.ip6, sllao, sizeof(sllao)));
+	}
+	for (i = 0; i < 4 * DPIP_ND6_NUM_NEIGHBORS; i++) {
+		snprintf(s, sizeof(s), "fc00:5::%x", 0x1000 + i);
+		test_ipaddr(&scanned, s);
+		TEST_ASSERT(next_hop(&scanned) == NULL, "nobody answers there");
+	}
+	for (i = 0; i < DPIP_ND6_NUM_NEIGHBORS; i++) {
+		left += neighbor_state(&known[i]) != ND6_NO_ENTRY;
+		resolving += neighbor_cache[i].state == ND6_INCOMPLETE;
+	}
+	TEST_ASSERT_EQ(left, DPIP_ND6_NUM_NEIGHBORS / 2, "half the cache stays with the neighbors known");
+	TEST_ASSERT_EQ(resolving, DPIP_ND6_NUM_NEIGHBORS / 2, "the other half is being resolved");
+	TEST_ASSERT_EQ(neighbor_state(&scanned), ND6_INCOMPLETE, "the last address asked for among them");
+
+	nd6_cleanup_netif(&tn.netif);
+	test_netif_drop_tx(&tn);
+	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
+}
+
 /* RFC 4861 7.2.5: what an advertisement does to its target's entry goes by
    the entry's state, the Solicited and Override flags and the address
    given, not by where it was sent. */
@@ -1686,9 +1721,10 @@ static void test_icmp6_router_becomes_host(void)
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 
-/* The neighbor cache full of link-local sources of echo requests, all being
-   resolved, two replies waiting for 'first'.  Output goes through neighbor
-   discovery until the caller restores output_ip6. */
+/* The neighbor cache full of link-local sources of echo requests: half of
+   them reachable, the others being resolved (fewer than would make a new
+   entry take one of them), two replies waiting for 'first'.  Output goes
+   through neighbor discovery until the caller restores output_ip6. */
 static void fill_neighbor_cache(const ip_addr_t *first)
 {
 	ip_addr_t src;
@@ -1703,6 +1739,9 @@ static void fill_neighbor_cache(const ip_addr_t *first)
 		snprintf(s, sizeof(s), "fe80::%x", 0x100 + i);
 		test_ipaddr(&src, s);
 		test_ip_input(&tn, echo_request(&src, &tn.ip6, 8));
+		if (i >= DPIP_ND6_NUM_NEIGHBORS / 2)
+			test_ip_input(&tn, neighbor_advert(&src, &tn.ip6, ND6_FLAG_SOLICITED |
+							   ND6_FLAG_OVERRIDE, 0xe));
 	}
 	test_netif_drop_tx(&tn);
 }
@@ -2044,6 +2083,7 @@ void test_icmp(void)
 	RUN_TEST(test_icmp6_reachable_time_bounded);
 	RUN_TEST(test_icmp6_router_becomes_host);
 	RUN_TEST(test_icmp6_neighbor_cache_full);
+	RUN_TEST(test_icmp6_neighbor_cache_scan);
 	RUN_TEST(test_icmp6_queue_sent_when_resolved);
 	RUN_TEST(test_icmp6_queue_flush_recycles_entry);
 	RUN_TEST(test_icmp6_solicitations_sent);

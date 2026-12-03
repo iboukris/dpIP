@@ -1509,7 +1509,9 @@ static s8_t nd6_find_neighbor_cache_entry(const ip6_addr_t *ip6addr,
  * If no unused entry is found, recycles by preference a STALE, PROBE or
  * DELAY entry, the REACHABLE one closest to expiry, then the INCOMPLETE
  * one with the most probes sent (one without queued packets first).
- * Routers are not recycled.
+ * Once half the cache is INCOMPLETE only those are recycled, so that a
+ * scan of an on-link prefix cannot push out every neighbor that is known
+ * (RFC 6583).  Routers are not recycled.
  *
  * @return The neighbor cache entry index that was created, -1 if no
  * entry could be created
@@ -1521,17 +1523,23 @@ static s8_t nd6_new_neighbor_cache_entry(void)
 		[ND6_PROBE] = 5, [ND6_STALE] = 6,
 	};
 	s8_t i, j = -1;
-	u8_t best = 0;
+	u8_t best = 0, unresolved = 0;
 	u32_t key = 0;
 
+	for (i = 0; i < DPIP_ND6_NUM_NEIGHBORS; i++) {
+		if (neighbor_cache[i].state == ND6_NO_ENTRY)
+			return i;
+		unresolved += neighbor_cache[i].state == ND6_INCOMPLETE &&
+			      !neighbor_cache[i].isrouter;
+	}
 	for (i = 0; i < DPIP_ND6_NUM_NEIGHBORS; i++) {
 		struct nd6_neighbor_cache_entry *e = &neighbor_cache[i];
 		u8_t r = rank[e->state];
 		u32_t k = 0;
 
-		if (e->state == ND6_NO_ENTRY)
-			return i;
 		if (e->isrouter)
+			continue;
+		if (2 * unresolved >= DPIP_ND6_NUM_NEIGHBORS && e->state != ND6_INCOMPLETE)
 			continue;
 		if (e->state == ND6_REACHABLE) {
 			k = ~e->counter.reachable_time;
