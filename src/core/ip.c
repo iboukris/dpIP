@@ -33,6 +33,7 @@
 #include "dpip/opt.h"
 #include "dpip/ip_addr.h"
 #include "dpip/ip.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/udp.h"
 #include "dpip/prot/ip.h"
 #include "dpip/prot/ip6.h"
@@ -158,9 +159,9 @@ void ip_icmp_unreach(const ip_addr_t *local, u16_t local_port,
 		     const ip_addr_t *remote, u16_t remote_port, u8_t proto,
 		     u32_t seq, int hard)
 {
-	(void)seq;
-	(void)hard;
-	if (proto == IP_PROTO_UDP)
+	if (proto == IP_PROTO_TCP)
+		tcp_icmp_unreach(local, local_port, remote, remote_port, seq, hard);
+	else if (proto == IP_PROTO_UDP)
 		udp_icmp_unreach(local, local_port, remote, remote_port);
 }
 

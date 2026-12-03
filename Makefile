@@ -25,7 +25,9 @@ LDFLAGS += $(shell $(PKGCONF) --libs libdpdk)
 include src/Makefile
 
 # example app
-EXAMPLE_SRCS = example/main.c example/udp_proxy_server.c
+EXAMPLE_SRCS = example/main.c example/http_server.c \
+               example/tcp_echo_server.c example/tcp_proxy_server.c \
+               example/udp_proxy_server.c
 EXAMPLE_OBJS = $(EXAMPLE_SRCS:.c=.o)
 
 # unit test binary

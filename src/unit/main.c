@@ -21,6 +21,8 @@ int main(int argc, char **argv)
 	test_ethdev();
 	test_udp();
 	test_icmp();
+	test_tcp();
+	test_multicore();
 
 	/* every suite must give back what it took */
 	tests_run++;

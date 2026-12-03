@@ -52,6 +52,7 @@
 #include "dpip/ip_addr.h"
 #include "dpip/ip6_addr.h"
 #include "dpip/netif.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/etharp.h"
 #include "dpip/stats.h"
 #include "dpip/sys.h"
@@ -211,6 +212,7 @@ struct netif *netif_add(struct netif *netif,
 static void
 netif_do_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
+	tcp_netif_ip_addr_changed(old_addr, new_addr);
 	udp_netif_ip_addr_changed(old_addr, new_addr);
 }
 

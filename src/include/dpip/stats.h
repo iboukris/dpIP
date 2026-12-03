@@ -32,6 +32,7 @@ struct stats_ {
 	struct stats_proto ip;
 	struct stats_proto icmp;
 	struct stats_proto udp;
+	struct stats_proto tcp;
 	struct stats_proto ip6;
 	struct stats_proto icmp6;
 	struct stats_proto nd6;
@@ -50,6 +51,7 @@ void stats_display_proto(const struct stats_proto *proto, const char *name);
 #define IP_STATS_INC(x)     STATS_INC(x)
 #define ICMP_STATS_INC(x)   STATS_INC(x)
 #define UDP_STATS_INC(x)    STATS_INC(x)
+#define TCP_STATS_INC(x)    STATS_INC(x)
 #define IP6_STATS_INC(x)    STATS_INC(x)
 #define ICMP6_STATS_INC(x)  STATS_INC(x)
 #define ND6_STATS_INC(x)    STATS_INC(x)

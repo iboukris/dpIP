@@ -22,6 +22,7 @@
 #include <dpip/pbuf.h>
 #include <dpip/netif.h>
 #include <dpip/etharp.h>
+#include <dpip/tcp.h>
 #include <dpip/udp.h>
 #include <dpip/timeouts.h>
 
@@ -29,6 +30,10 @@
 #include <dpip/ethdev.h>
 #include <dpip/stats.h>
 
+struct tcp_pcb *setup_http_server(int http_port, size_t content_len);
+struct tcp_pcb *setup_tcp_echo_server(int tcp_echo_port);
+struct tcp_pcb *setup_tcp_proxy_server(int tcp_proxy_port, ip_addr_t tcp_proxy_target,
+				       int tcp_proxy_target_port);
 struct udp_pcb *setup_udp_proxy_server(int udp_proxy_port, ip_addr_t udp_proxy_target,
 				       int udp_proxy_target_port);
 /* Release the UDP proxy's flows (and their pcbs) before dpip_fini(). */

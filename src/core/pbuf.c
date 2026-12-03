@@ -7,9 +7,10 @@
 #include "dpip/debug.h"
 #include "dpip/pbuf.h"
 #include "dpip/init.h"
+#include "dpip/sys.h"
 #include "dpip/prot/ethernet.h"
 #include "dpip/prot/ip6.h"
-#include "dpip/prot/udp.h"
+#include "dpip/prot/tcp.h"
 
 #include <string.h>
 
@@ -19,7 +20,7 @@ struct rte_mbuf *pbuf_alloc(u16_t length)
 
 	/* every header the stack prepends fits; options travel in 'length' */
 	RTE_BUILD_BUG_ON(RTE_PKTMBUF_HEADROOM <
-			 SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR + IP6_HLEN + UDP_HLEN);
+			 SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR + IP6_HLEN + TCP_HLEN);
 	if (p == NULL || rte_pktmbuf_append(p, length) == NULL) {
 		DPIP_DEBUGF(PBUF_DEBUG, ("pbuf_alloc: no mbuf for %" U16_F " bytes\n",
 					 length));
@@ -69,6 +70,27 @@ void pbuf_realloc(struct rte_mbuf *p, u16_t new_len)
 		shrink -= chop_tail(p);
 	if (rte_pktmbuf_data_len(rte_pktmbuf_lastseg(p)) == 0)
 		chop_tail(p);
+}
+
+static __thread const struct rte_mempool *short_pool;
+static __thread uint64_t short_sampled_us;
+static __thread int short_verdict;
+
+int pbuf_pool_short(const struct rte_mbuf *p)
+{
+	uint64_t now = sys_now_us();
+
+	if (p->pool != short_pool || now - short_sampled_us >= 1000) {
+		short_pool = p->pool;
+		short_sampled_us = now;
+		short_verdict = rte_mempool_avail_count(p->pool) < p->pool->size / 8;
+	}
+	return short_verdict;
+}
+
+void pbuf_pool_short_reset(void)
+{
+	short_pool = NULL;
 }
 
 u32_t

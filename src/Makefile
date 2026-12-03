@@ -18,6 +18,12 @@ DPIP_CORE_SRCS = \
 	src/core/netif.c \
 	src/core/pbuf.c \
 	src/core/stats.c \
+	src/core/tcp.c \
+	src/core/tcp_in.c \
+	src/core/tcp_out.c \
+	src/core/tcp_rack.c \
+	src/core/tcp_cc.c \
+	src/core/tcp_rate.c \
 	src/core/udp.c \
 	src/core/timeouts.c \
 	src/core/sys.c \

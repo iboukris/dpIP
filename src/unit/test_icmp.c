@@ -635,6 +635,15 @@ static void udp_cb(void *arg, struct udp_pcb *pcb, struct rte_mbuf *p,
 	rte_pktmbuf_free(p);
 }
 
+static err_t connected_cb(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+	struct test_app *app = arg;
+
+	(void)pcb;
+	app->connected++;
+	return err;
+}
+
 /* ICMP error (type, code, and the 32-bit field after the checksum: MTU,
    pointer) from the peer, quoting the packet we transmitted (m, left to
    the caller). */
@@ -669,6 +678,62 @@ static struct rte_mbuf *unreach_about(const ip_addr_t *peer, const ip_addr_t *lo
 				      const struct rte_mbuf *m, u8_t code)
 {
 	return error_about(peer, local, m, IP_IS_V6(peer) ? ICMP6_TYPE_DUR : ICMP_DUR, code);
+}
+
+/* RFC 1122 4.2.3.9: a hard error ends a connection attempt, a soft one
+   does not. */
+static void unreach_and_connect(const ip_addr_t *peer, const ip_addr_t *local,
+				u8_t hard, u8_t soft)
+{
+	static struct test_app app;
+	struct tcp_pcb *pcb;
+	struct rte_mbuf *m;
+
+	memset(&app, 0, sizeof(app));
+	pcb = tcp_new_ip_type(IP_GET_TYPE(peer));
+	test_app_attach(&app, pcb);
+	TEST_ASSERT_EQ(tcp_connect(pcb, peer, 7777, connected_cb), ERR_OK, "connect");
+	m = test_netif_pop_tx(&tn);
+	TEST_ASSERT(m != NULL, "SYN sent");
+	test_ip_input(&tn, unreach_about(peer, local, m, soft));
+	TEST_ASSERT_EQ(app.err_calls, 0, "soft error: attempt goes on");
+	TEST_ASSERT(app.pcb != NULL && app.pcb->state == SYN_SENT, "still connecting");
+
+	{
+		/* a hard error with a bad checksum is no error at all */
+		struct rte_mbuf *bad = unreach_about(peer, local, m, hard);
+		u16_t hlen = IP_IS_V6(peer) ? IP6_HLEN : IP_HLEN;
+
+		rte_pktmbuf_mtod_offset(bad, u8_t *, hlen + 2)[0] ^= 0x55;
+		test_ip_input(&tn, bad);
+		TEST_ASSERT_EQ(app.err_calls, 0, "corrupt error ignored");
+
+		/* RFC 5927 4.1: one quoting another sequence number is forged */
+		rte_pktmbuf_mtod_offset(m, u8_t *, hlen + 4)[0] ^= 0x80;
+		bad = unreach_about(peer, local, m, hard);
+		rte_pktmbuf_mtod_offset(m, u8_t *, hlen + 4)[0] ^= 0x80;
+		test_ip_input(&tn, bad);
+		TEST_ASSERT_EQ(app.err_calls, 0, "error quoting another sequence ignored");
+		TEST_ASSERT(app.pcb != NULL && app.pcb->state == SYN_SENT, "still connecting");
+	}
+
+	test_ip_input(&tn, unreach_about(peer, local, m, hard));
+	rte_pktmbuf_free(m);
+	TEST_ASSERT_EQ(app.err_calls, 1, "hard error: attempt aborted");
+	TEST_ASSERT_EQ(app.last_err, ERR_ABRT, "reported as abort");
+	TEST_ASSERT(app.pcb == NULL && app.connected == 0, "never connected");
+	test_netif_drop_tx(&tn);
+	TEST_ASSERT(tcp_pcbs_sane(), "lists consistent");
+}
+
+static void test_icmp_unreach_connect_ipv4(void)
+{
+	unreach_and_connect(&peer4, &tn.ip, ICMP_DUR_PORT, ICMP_DUR_HOST);
+}
+
+static void test_icmp_unreach_connect_ipv6(void)
+{
+	unreach_and_connect(&peer6, &tn.ip6, ICMP6_DUR_PORT, ICMP6_DUR_ADDRESS);
 }
 
 /* RFC 1122 4.1.3.3: a connected UDP pcb hears about the error. */
@@ -725,6 +790,7 @@ static void test_icmp_unreach_link_local(void)
 	test_ipaddr(&peer, "fe80::2");
 	netif_add_ip6_address(&tn.netif, ip_2_ip6(&ll), &idx);
 	ip6_addr_set_zone(ip_2_ip6(&peer), netif_get_index(&tn.netif));
+	unreach_and_connect(&peer, netif_ip_addr6(&tn.netif, idx), ICMP6_DUR_PORT, ICMP6_DUR_ADDRESS);
 	unreach_and_udp(&peer, netif_ip_addr6(&tn.netif, idx));
 	netif_ip6_addr_set_state(&tn.netif, idx, IP6_ADDR_INVALID);
 }
@@ -1882,6 +1948,8 @@ void test_icmp(void)
 	RUN_TEST(test_ip6_truncated);
 	RUN_TEST(test_icmp_no_error_to_unspecified_source);
 	RUN_TEST(test_icmp_protocol_unreachable);
+	RUN_TEST(test_icmp_unreach_connect_ipv4);
+	RUN_TEST(test_icmp_unreach_connect_ipv6);
 	RUN_TEST(test_icmp_unreach_udp_ipv4);
 	RUN_TEST(test_icmp_unreach_udp_ipv6);
 	RUN_TEST(test_icmp_unreach_link_local);

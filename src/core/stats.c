@@ -34,6 +34,7 @@ void stats_display(void)
 	stats_display_proto(&dpip_stats.ip, "IP");
 	stats_display_proto(&dpip_stats.icmp, "ICMP");
 	stats_display_proto(&dpip_stats.udp, "UDP");
+	stats_display_proto(&dpip_stats.tcp, "TCP");
 	stats_display_proto(&dpip_stats.ip6, "IPv6");
 	stats_display_proto(&dpip_stats.icmp6, "ICMPv6");
 	stats_display_proto(&dpip_stats.nd6, "ND6");

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  * Unit-test harness: EAL + mbuf pool + dpip_init, a capturing netif, and
- * builders for IPv4/IPv6 packets (UDP, Ethernet/VLAN/ARP framing)
+ * builders for IPv4/IPv6 packets (UDP, TCP, Ethernet/VLAN/ARP framing)
  * to feed the stack as if they had arrived from the wire.
  */
 #ifndef DPIP_UNIT_HARNESS_H
@@ -20,7 +20,10 @@
 #include "dpip/ip.h"
 #include "dpip/ip_addr.h"
 #include "dpip/err.h"
+#include "dpip/tcp.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/prot/ip4.h"
+#include "dpip/prot/tcp.h"
 #include "dpip/inet_chksum.h"
 #include "dpip/ip6.h"
 #include "dpip/ethernet.h"
@@ -106,6 +109,11 @@ struct rte_mbuf *test_mbuf_chain(const void *data, u32_t len);
 struct rte_mbuf *test_udp_packet(const ip_addr_t *src, u16_t sport,
 				 const ip_addr_t *dst, u16_t dport,
 				 const void *data, u16_t len);
+/* IPv4/IPv6 + TCP segment. */
+struct rte_mbuf *test_tcp_segment(const ip_addr_t *src, u16_t src_port,
+				  const ip_addr_t *dst, u16_t dst_port,
+				  u32_t seq, u32_t ack, u8_t flags, u16_t wnd,
+				  const void *data, u16_t len);
 /* Prepend an Ethernet header from test_peer_mac to netif's MAC, with an
    802.1Q tag when vlan != 0; for ethernet_input(). */
 struct rte_mbuf *test_eth_frame(struct rte_mbuf *p, const struct netif *netif,
@@ -121,5 +129,74 @@ struct rte_mbuf *test_nd_packet(const ip_addr_t *src, const ip_addr_t *dst,
 /* Hand a packet (data pointer at the IP header, IPv4 or IPv6) to the
    stack as if it arrived on tn.  Consumes p. */
 void test_ip_input(struct test_netif *tn, struct rte_mbuf *p);
+
+/* Decode a captured TCP packet (data pointer at the IPv4/IPv6 header). */
+struct test_tcp_info {
+	u32_t seq, ack;
+	u8_t flags;
+	u16_t wnd;
+	u16_t len;		/* payload bytes */
+	u16_t src_port, dst_port;
+};
+int test_tcp_decode(const struct rte_mbuf *m, struct test_tcp_info *info);
+
+void test_tcp_remove_all(void);
+
+/* ---- simulated TCP peer ---------------------------------------------- */
+
+/* Application side of one connection: what the stack's callbacks report. */
+struct test_app {
+	struct tcp_pcb *pcb;
+	int accepted;
+	int connected;
+	int closed;		/* recv(NULL) */
+	int err_calls;
+	err_t last_err;
+	int sent_calls;
+	u32_t sent_bytes;
+	u32_t recv_bytes;
+	int hold;		/* do not call tcp_recved: let our window close */
+	u32_t held;
+	u8_t recv_buf[8192];
+};
+
+/* A peer talking to the stack through tn, plus the app it talks to.
+   An IPv6 peer address talks to tn's IPv6 address. */
+struct test_conn {
+	struct test_netif *tn;
+	ip_addr_t peer_ip;
+	const ip_addr_t *local_ip;
+	u16_t peer_port;
+	u16_t local_port;
+	u32_t seq;		/* next byte the peer sends */
+	u32_t ack;		/* next byte the peer expects from us */
+	u16_t wnd;		/* window the peer advertises */
+	struct test_app app;
+};
+
+void test_conn_init(struct test_conn *c, struct test_netif *tn,
+		    const char *peer_ip, u16_t peer_port, u16_t local_port);
+/* Empty stack and TX ring, zero the app: every test starts here. */
+void test_conn_reset(struct test_conn *c);
+/* Install the app callbacks on a pcb. */
+void test_app_attach(struct test_app *app, struct tcp_pcb *pcb);
+/* peer -> stack, advancing c->seq by len (+1 for SYN/FIN). */
+void test_conn_send(struct test_conn *c, u8_t flags, const void *data, u16_t len);
+/* peer -> stack with every field explicit; c->seq is not touched. */
+void test_conn_send_raw(struct test_conn *c, u32_t seq, u32_t ack, u8_t flags,
+			u16_t wnd, const void *data, u16_t len);
+/* Next transmitted TCP segment; 0 when the ring is empty. */
+int test_conn_pop_tx(struct test_conn *c, struct test_tcp_info *info);
+/* Drain transmitted segments, tracking the highest byte sent (c->ack);
+   returns the number carrying payload, summing payload into *bytes. */
+int test_conn_drain_tx(struct test_conn *c, u32_t *bytes);
+/* Listen on c->local_port and complete a passive open; app.pcb is
+   ESTABLISHED afterwards.  Returns the listen pcb or NULL. */
+struct tcp_pcb *test_conn_open_passive(struct test_conn *c);
+/* One more peer connecting to an existing listener: handshake from c,
+   c->app attached to the accepted pcb.  1 on success. */
+int test_conn_accept(struct test_conn *c, struct tcp_pcb *lpcb);
+/* The accept callback test_conn_accept() installs (arg: a test_app). */
+err_t test_app_accept(void *arg, struct tcp_pcb *newpcb, err_t err);
 
 #endif /* DPIP_UNIT_HARNESS_H */

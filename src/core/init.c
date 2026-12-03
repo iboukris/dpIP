@@ -11,6 +11,7 @@
 #include "dpip/memp.h"
 #include "dpip/netif.h"
 #include "dpip/ip.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/timeouts.h"
 #include "dpip/etharp.h"
 #include "dpip/nd6.h"
@@ -42,18 +43,22 @@ int dpip_init(const struct dpip_config *config)
 	sys_init();
 	ip_init();
 	nd6_init();
+	tcp_init();
 	udp_init();
 	err = sys_timeouts_init();
 	if (err != 0)
 		goto fail;
 	return 0;
 fail:
+	tcp_fini();
 	dpip_pktmbuf_pool = NULL;
 	return err;
 }
 
 void dpip_fini(void)
 {
+	/* connections first, while the interfaces can still carry their RSTs */
+	tcp_fini();
 	udp_fini();
 	while (netif_list != NULL)
 		netif_remove(netif_list);

@@ -5,121 +5,244 @@
 
 #include "example.h"
 
-ip_addr_t proxy_target;
-int proxy_target_port;
+static ip_addr_t proxy_target;
+static u16_t proxy_target_port;
 
-static err_t tcp_proxy_sent_handler(void *arg, struct tcp_pcb *tpcb, u16_t len)
+/*
+ * One client connection relayed to one backend connection.  Leg 0 is the
+ * client, leg 1 the backend.  What arrives on a leg waits in its queue
+ * until the other leg's send buffer takes it, and only then is the
+ * arriving leg's window reopened: a slow side slows the other down instead
+ * of piling up mbufs.
+ *
+ * A leg's pcb is forgotten (callbacks detached, pointer cleared) once it
+ * has both received the peer's FIN and sent ours: it goes through LAST-ACK
+ * or TIME-WAIT on its own and the stack frees it there (an err callback
+ * left attached would hear ERR_CLSD).  After an error the stack has freed
+ * it already.  The state goes with the last leg.
+ */
+struct proxy_conn {
+	struct tcp_pcb *pcb[2];
+	struct rte_mbuf *head[2], *tail[2];	/* from leg i, for leg !i */
+	bool eof[2];		/* FIN received on leg i */
+	bool shut[2];		/* our FIN queued on leg i */
+	bool connected;		/* the backend leg is up */
+};
+
+static void proxy_free(struct proxy_conn *c)
 {
-	struct tcp_pcb *other_tpcb = arg;
-	tcp_recved(other_tpcb, len);
-	tcp_recved(tpcb, len);
-	fprintf(stdout, "sent: pcb: %p (%d), other pcb: %p (%d)\n", tpcb, tpcb->state, other_tpcb,
-		other_tpcb->state);
-	fprintf(stdout, "sent: len %d, qlen %d\n", len, tpcb->snd_queuelen);
-	if (other_tpcb->state >= FIN_WAIT_1 && tpcb->snd_queuelen == 0)
-		tcp_shutdown(tpcb, 0, 1);
-	return ERR_OK;
+	rte_pktmbuf_free(c->head[0]);
+	rte_pktmbuf_free(c->head[1]);
+	free(c);
 }
 
-static err_t tcp_proxy_recv_handler(void *arg, struct tcp_pcb *tpcb, struct rte_mbuf *p, err_t err)
+static void proxy_detach(struct proxy_conn *c, int i)
 {
-	fprintf(stdout, "proxy_recv: mbuf on pcb: %p (%d)\n", tpcb, tpcb->state);
-	if (err != ERR_OK)
-		return err;
-	if (!arg) {
-		fprintf(stdout, "proxy_recv: no other proxy pcb\n");
-		tcp_close(tpcb);
-		return ERR_OK;
+	struct tcp_pcb *pcb = c->pcb[i];
+
+	tcp_arg(pcb, NULL);
+	tcp_recv(pcb, NULL);
+	tcp_sent(pcb, NULL);
+	tcp_err(pcb, NULL);
+	c->pcb[i] = NULL;
+}
+
+/* Forget legs that are done both ways; true when the state is gone too. */
+static bool proxy_reap(struct proxy_conn *c)
+{
+	int i;
+
+	for (i = 0; i < 2; i++)
+		if (c->pcb[i] != NULL && c->eof[i] && c->shut[i])
+			proxy_detach(c, i);
+	if (c->pcb[0] == NULL && c->pcb[1] == NULL) {
+		proxy_free(c);
+		return true;
 	}
-	struct tcp_pcb *other_tpcb = arg;
-	if (!p) {
-		fprintf(stdout, "recv: empty mbuf on pcb: %p (%d) shutdown rx\n", tpcb,
-			tpcb->state);
-		fprintf(stdout, "recv: other proxy pcb (state): %p (%d)\n", other_tpcb,
-			other_tpcb->state);
-		tcp_shutdown(tpcb, 1, 0);
-		return ERR_OK;
+	return false;
+}
+
+/* Move what leg i received into leg !i; pass its FIN on once drained.
+   True when the connection state is gone. */
+static bool proxy_flush(struct proxy_conn *c, int i)
+{
+	struct tcp_pcb *src = c->pcb[i], *dst = c->pcb[!i];
+
+	if (dst == NULL || !c->connected)
+		return false;
+	while (c->head[i] != NULL) {
+		struct rte_mbuf *m = c->head[i];
+		u16_t n = RTE_MIN(rte_pktmbuf_data_len(m), tcp_sndbuf(dst));
+
+		if (rte_pktmbuf_data_len(m) == 0) {
+			/* an empty segment (the stack trimmed it): skip it */
+		} else if (n == 0 || tcp_write(dst, rte_pktmbuf_mtod(m, void *), n,
+					       TCP_WRITE_FLAG_COPY) != ERR_OK) {
+			break;	/* dst's sent callback resumes, or its poll timer */
+		}
+		if (src != NULL)
+			tcp_recved(src, n);
+		if (n < rte_pktmbuf_data_len(m)) {
+			rte_pktmbuf_adj(m, n);
+			break;
+		}
+		c->head[i] = m->next;
+		m->next = NULL;
+		rte_pktmbuf_free_seg(m);
 	}
+	if (c->head[i] == NULL) {
+		c->tail[i] = NULL;
+		if (c->eof[i] && !c->shut[!i] && tcp_shutdown(dst, 0, 1) == ERR_OK)
+			c->shut[!i] = true;
+	}
+	tcp_output(dst);
+	return proxy_reap(c);
+}
 
-	fprintf(stdout, "proxy_recv: send mbuf on pcb: %p (%d)\n", other_tpcb, other_tpcb->state);
-	char *buf = rte_pktmbuf_mtod(p, char *);
-	int len = rte_pktmbuf_data_len(p);
-	assert(tcp_sndbuf(other_tpcb) >= len);
-	assert(tcp_write(other_tpcb, buf, len, TCP_WRITE_FLAG_COPY) == ERR_OK);
-	assert(tcp_output(other_tpcb) == ERR_OK);
-	tcp_sent(other_tpcb, tcp_proxy_sent_handler);
-	rte_pktmbuf_free(p);
+/* The leg a callback is about: the client's pcb is leg 0. */
+static int proxy_leg(const struct proxy_conn *c, const struct tcp_pcb *pcb)
+{
+	return pcb == c->pcb[1];
+}
 
+static err_t proxy_recv(void *arg, struct tcp_pcb *pcb, struct rte_mbuf *p, err_t err)
+{
+	struct proxy_conn *c = arg;
+	int i = proxy_leg(c, pcb);
+
+	(void)err;
+	if (p == NULL) {
+		c->eof[i] = true;
+	} else {
+		if (c->tail[i] != NULL)
+			c->tail[i]->next = p;
+		else
+			c->head[i] = p;
+		for (c->tail[i] = p; c->tail[i]->next != NULL;)
+			c->tail[i] = c->tail[i]->next;
+	}
+	proxy_flush(c, i);
 	return ERR_OK;
 }
 
-static void error_cb(void *arg, err_t err)
+static err_t proxy_sent(void *arg, struct tcp_pcb *pcb, u32_t len)
 {
-	fprintf(stdout, "error_cb: arg=%p err=%d\n", arg, err);
-	tcp_debug_print_pcbs();
-}
+	struct proxy_conn *c = arg;
 
-static void set_sock_opt(struct tcp_pcb *tpcb)
-{
-	tcp_setprio(tpcb, TCP_PRIO_MAX);
-	tcp_nagle_disable(tpcb);
-	tpcb->so_options |= SOF_KEEPALIVE;
-	tpcb->keep_intvl = (60 * 1000);
-	tpcb->keep_idle = (60 * 1000);
-	tpcb->keep_cnt = 1;
-}
-
-static err_t tcp_proxy_connected_handler(void *arg
-					 __attribute__((unused)), struct tcp_pcb *tpcb, err_t err)
-{
-	if (err != ERR_OK)
-		return err;
-
-	fprintf(stdout, "connected proxy pcb=%p arg=%p\n", tpcb, arg);
-	tcp_recv(tpcb, tcp_proxy_recv_handler);
-	tcp_err(tpcb, error_cb);
-	set_sock_opt(tpcb);
-
+	(void)len;
+	/* room on this leg for what the other one received */
+	proxy_flush(c, !proxy_leg(c, pcb));
 	return ERR_OK;
 }
 
-static err_t tcp_proxy_accept_handler(void *arg
-				      __attribute__((unused)), struct tcp_pcb *tpcb, err_t err)
+/* A write that failed with nothing in flight (no mbufs or control blocks)
+   gets no sent callback: the leg's poll timer retries what waits for it. */
+static err_t proxy_poll(void *arg, struct tcp_pcb *pcb)
 {
-	if (err != ERR_OK)
-		return err;
+	struct proxy_conn *c = arg;
 
-	struct tcp_pcb *client_tpcb;
-	assert((client_tpcb = tcp_new()) != NULL);
-	tcp_err(client_tpcb, error_cb);
-	set_sock_opt(client_tpcb);
-
-	tcp_arg(client_tpcb, (void *)tpcb);
-	tcp_arg(tpcb, (void *)client_tpcb);
-
-	tcp_recv(tpcb, tcp_proxy_recv_handler);
-	tcp_err(tpcb, error_cb);
-	set_sock_opt(tpcb);
-
-	assert(tcp_connect
-	       (client_tpcb, &proxy_target, proxy_target_port,
-		tcp_proxy_connected_handler) == ERR_OK);
-
-	return err;
+	if (c != NULL && c->head[!proxy_leg(c, pcb)] != NULL)
+		proxy_flush(c, !proxy_leg(c, pcb));
+	return ERR_OK;
 }
 
-struct tcp_pcb *setup_tcp_proxy_server(int tcp_proxy_port, ip_addr_t tcp_proxy_target,
-				       int tcp_proxy_target_port)
+/* Leg i failed and the stack freed its pcb: the other leg goes too. */
+static void proxy_error(struct proxy_conn *c, int i, err_t err)
 {
-	struct tcp_pcb *prox_tpcb;
+	struct tcp_pcb *other = c->pcb[!i];
 
-	assert((prox_tpcb = tcp_new()) != NULL);
-	assert(tcp_bind(prox_tpcb, IP_ANY_TYPE, tcp_proxy_port) == ERR_OK);
-	assert(tcp_listen(prox_tpcb) == ERR_OK);
+	fprintf(stdout, "proxy: %s leg error %d\n", i ? "backend" : "client", err);
+	c->pcb[i] = NULL;
+	if (other != NULL) {
+		proxy_detach(c, !i);
+		tcp_abort(other);
+	}
+	proxy_free(c);
+}
 
-	proxy_target = tcp_proxy_target;
-	proxy_target_port = tcp_proxy_target_port;
-	tcp_accept(prox_tpcb, tcp_proxy_accept_handler);
+static void proxy_error_client(void *arg, err_t err)
+{
+	proxy_error(arg, 0, err);
+}
 
-	return prox_tpcb;
+static void proxy_error_backend(void *arg, err_t err)
+{
+	proxy_error(arg, 1, err);
+}
+
+static err_t proxy_connected(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+	struct proxy_conn *c = arg;
+
+	(void)err;
+	c->connected = true;
+	tcp_recv(pcb, proxy_recv);
+	tcp_sent(pcb, proxy_sent);
+	tcp_poll(pcb, proxy_poll, 1);	/* every 500 ms */
+	/* what the client sent meanwhile, its FIN included */
+	proxy_flush(c, 0);
+	return ERR_OK;
+}
+
+static void set_sock_opt(struct tcp_pcb *pcb)
+{
+	tcp_nagle_disable(pcb);
+	tcp_set_keepalive(pcb, 60 * 1000, 60 * 1000, 1);
+}
+
+static err_t proxy_accept(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+	struct proxy_conn *c;
+	struct tcp_pcb *backend;
+
+	(void)arg;
+	if (err != ERR_OK || pcb == NULL)
+		return ERR_VAL;
+	c = calloc(1, sizeof(*c));
+	backend = tcp_new_ip_type(IP_GET_TYPE(&proxy_target));
+	if (c == NULL || backend == NULL)
+		goto fail;
+	c->pcb[0] = pcb;
+	c->pcb[1] = backend;
+	tcp_arg(pcb, c);
+	tcp_recv(pcb, proxy_recv);
+	tcp_sent(pcb, proxy_sent);
+	tcp_err(pcb, proxy_error_client);
+	tcp_poll(pcb, proxy_poll, 1);
+	tcp_arg(backend, c);
+	tcp_err(backend, proxy_error_backend);
+	set_sock_opt(backend);
+	if (tcp_connect(backend, &proxy_target, proxy_target_port,
+			proxy_connected) != ERR_OK)
+		goto fail;
+	return ERR_OK;
+fail:
+	/* out of memory or no route: nothing to relay to */
+	if (backend != NULL) {
+		tcp_err(backend, NULL);
+		tcp_close(backend);
+	}
+	free(c);
+	tcp_arg(pcb, NULL);
+	tcp_err(pcb, NULL);
+	tcp_abort(pcb);
+	return ERR_ABRT;
+}
+
+struct tcp_pcb *setup_tcp_proxy_server(int port, ip_addr_t target, int target_port)
+{
+	struct tcp_pcb *pcb = tcp_new();
+
+	if (pcb == NULL)
+		return NULL;
+	if (tcp_bind(pcb, IP_ANY_TYPE, port) != ERR_OK ||
+	    tcp_listen(pcb) != ERR_OK) {
+		tcp_close(pcb);
+		return NULL;
+	}
+	proxy_target = target;
+	proxy_target_port = (u16_t)target_port;
+	set_sock_opt(pcb);	/* inherited by every client connection */
+	tcp_accept(pcb, proxy_accept);
+	return pcb;
 }

@@ -184,8 +184,8 @@ err_t ip_input(struct rte_mbuf *p, struct netif *inp);
 /* The settings below back to their defaults; called by dpip_init(). */
 void ip_init(void);
 
-/* The packet being delivered: valid inside a receive callback
-   (udp_recv), NULL elsewhere.  Gives a wildcard-bound
+/* The packet being delivered: valid inside a receive callback (udp_recv,
+   tcp_recv, tcp_accept), NULL elsewhere.  Gives a wildcard-bound
    pcb the address a datagram was sent to (RFC 1122 4.1.3.5):
    ip_current_dest_addr(ip_current_input()). */
 const struct ip_data *ip_current_input(void);

@@ -10,6 +10,7 @@
 #include "dpip/debug.h"
 #include "dpip/sys.h"
 #include "dpip/timeouts.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/etharp.h"
 #include "dpip/nd6.h"
 
@@ -134,14 +135,17 @@ void sys_check_timeouts(void)
 	}
 }
 
-/* Stack-internal periodic timers.  Each is re-armed from the time it ran,
-   not from when it was due: after the poll loop stalls, that would replay
-   every missed tick back to back. */
+/* Stack-internal periodic timers.  tcp_tmr() is a no-op while no TCP
+   PCB exists, so it is simply always armed.  Each is re-armed from the
+   time it ran, not from when it was due: after the poll loop stalls, that
+   would replay every missed tick back to back, and tcp_slowtmr's run
+   through the RTO in microseconds. */
 static __thread struct cyclic_timer {
 	uint32_t interval_ms;
 	void (*handler)(void);
 	struct dpip_timer timer;
 } cyclic_timers[] = {
+	{ TCP_TMR_INTERVAL, tcp_tmr, { .fn = NULL } },
 	{ ARP_TMR_INTERVAL, etharp_tmr, { .fn = NULL } },
 	{ ND6_TMR_INTERVAL, nd6_tmr, { .fn = NULL } },
 };

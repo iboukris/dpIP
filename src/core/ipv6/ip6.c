@@ -48,6 +48,7 @@
 #include "dpip/ip6_addr.h"
 #include "dpip/icmp6.h"
 #include "dpip/udp.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/nd6.h"
 #include "dpip/debug.h"
 #include "dpip/stats.h"
@@ -708,6 +709,9 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		break;
 	case IP6_NEXTH_UDP:
 		udp_input(p, inp, &ip_data);
+		break;
+	case IP6_NEXTH_TCP:
+		tcp_input(p, inp, &ip_data);
 		break;
 	case IP6_NEXTH_ICMP6:
 		icmp6_input(p, inp, &ip_data);

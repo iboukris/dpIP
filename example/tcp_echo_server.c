@@ -5,65 +5,172 @@
 
 #include "example.h"
 
-static err_t tcp_echo_recv_handler(void *arg, struct tcp_pcb *tpcb, struct rte_mbuf *p, err_t err)
-{
-	if (arg)
-		fprintf(stdout, "recv: got unexpected arg\n");
-	if (err != ERR_OK)
-		return err;
-	if (!p) {
-		fprintf(stdout, "recv: empty mbuf, closing pcb: %p\n", tpcb);
-		tcp_close(tpcb);
-		return ERR_OK;
-	}
+/* Bytes received but not yet echoed that a connection may hold beyond its
+   receive window.  Past it the window reopens only as data moves into the
+   send buffer, so a client that sends without reading is slowed down
+   instead of filling the mbuf pool every connection shares. */
+#define ECHO_MAX_PENDING (1024 * 1024)
 
-	char *buf = rte_pktmbuf_mtod(p, char *);
-	int len = rte_pktmbuf_pkt_len(p);
-	assert(tcp_sndbuf(tpcb) >= len);
-	assert(tcp_write(tpcb, buf, len, TCP_WRITE_FLAG_COPY) == ERR_OK);
-	assert(tcp_output(tpcb) == ERR_OK);
-	tcp_recved(tpcb, rte_pktmbuf_pkt_len(p));
-	rte_pktmbuf_free(p);
+struct echo_state {
+	struct rte_mbuf *head, *tail;	/* segments not yet written */
+	u32_t pending;			/* bytes in them */
+	u32_t owed;			/* of those, not yet given back to the window */
+	bool eof;			/* the client sent FIN */
+};
+
+/* Reopen the window for owed bytes while what is held stays under the cap */
+static void echo_credit(struct tcp_pcb *pcb, struct echo_state *st)
+{
+	u32_t held = st->pending - st->owed;	/* window already reopened */
+	u32_t give;
+
+	if (held >= ECHO_MAX_PENDING)
+		return;
+	give = RTE_MIN(st->owed, ECHO_MAX_PENDING - held);
+	st->owed -= give;
+	tcp_recved(pcb, give);
+}
+
+static void echo_free_state(struct echo_state *st)
+{
+	rte_pktmbuf_free(st->head);
+	free(st);
+}
+
+/* Write what fits into the send buffer. */
+static void echo_write(struct tcp_pcb *pcb, struct echo_state *st)
+{
+	while (st->head != NULL) {
+		struct rte_mbuf *m = st->head;
+		u16_t n = RTE_MIN(rte_pktmbuf_data_len(m), tcp_sndbuf(pcb));
+
+		if (rte_pktmbuf_data_len(m) == 0) {
+			/* an empty segment (the stack trimmed it): skip it */
+		} else if (n == 0 || tcp_write(pcb, rte_pktmbuf_mtod(m, void *), n,
+					       TCP_WRITE_FLAG_COPY) != ERR_OK) {
+			break;	/* the sent callback resumes, or the poll timer */
+		}
+		st->pending -= n;
+		/* owed bytes are the newest; written ones are owed no more */
+		if (st->owed > st->pending) {
+			tcp_recved(pcb, st->owed - st->pending);
+			st->owed = st->pending;
+		}
+		if (n < rte_pktmbuf_data_len(m)) {
+			rte_pktmbuf_adj(m, n);
+			break;
+		}
+		st->head = m->next;
+		m->next = NULL;
+		rte_pktmbuf_free_seg(m);
+	}
+	if (st->head == NULL)
+		st->tail = NULL;
+	echo_credit(pcb, st);
+	tcp_output(pcb);
+}
+
+/* Write, and close once the client is done and everything is written. */
+static err_t echo_flush(struct tcp_pcb *pcb, struct echo_state *st)
+{
+	echo_write(pcb, st);
+	if (st->eof && st->head == NULL) {
+		tcp_arg(pcb, NULL);
+		tcp_recv(pcb, NULL);
+		tcp_sent(pcb, NULL);
+		tcp_err(pcb, NULL);
+		echo_free_state(st);
+		return tcp_close(pcb);
+	}
 	return ERR_OK;
 }
 
-static void error_cb(void *arg, err_t err)
+static err_t echo_sent(void *arg, struct tcp_pcb *pcb, u32_t len)
 {
-	fprintf(stdout, "error_cb: arg=%p err=%d\n", arg, err);
-	tcp_debug_print_pcbs();
+	(void)len;
+	return arg ? echo_flush(pcb, arg) : ERR_OK;
 }
 
-static void set_sock_opt(struct tcp_pcb *tpcb)
+/* A write that failed with nothing in flight (no mbufs or control blocks)
+   gets no sent callback: the poll timer retries.  Only the write: the sent
+   callback for it closes, and nothing may close the pcb from here (the
+   timer uses it afterwards). */
+static err_t echo_poll(void *arg, struct tcp_pcb *pcb)
 {
-	tcp_setprio(tpcb, TCP_PRIO_MAX);
-	tcp_nagle_disable(tpcb);
-	//tpcb->so_options |= SOF_KEEPALIVE;
-	tpcb->keep_intvl = (60 * 1000);
-	tpcb->keep_idle = (60 * 1000);
-	tpcb->keep_cnt = 1;
+	struct echo_state *st = arg;
+
+	if (st != NULL && st->head != NULL)
+		echo_write(pcb, st);
+	return ERR_OK;
 }
 
-static err_t tcp_echo_accept_handler(void *arg
-				     __attribute__((unused)), struct tcp_pcb *tpcb, err_t err)
+static err_t echo_recv(void *arg, struct tcp_pcb *pcb, struct rte_mbuf *p, err_t err)
 {
-	if (err != ERR_OK)
-		return err;
+	struct echo_state *st = arg;
+	struct rte_mbuf *seg;
 
-	tcp_recv(tpcb, tcp_echo_recv_handler);
-	tcp_err(tpcb, error_cb);
-	set_sock_opt(tpcb);
-
-	return err;
+	(void)err;
+	if (p == NULL) {
+		st->eof = true;
+		return echo_flush(pcb, st);
+	}
+	/* queue each segment of the chain on its own */
+	if (st->tail)
+		st->tail->next = p;
+	else
+		st->head = p;
+	for (seg = p; seg != NULL; seg = seg->next) {
+		st->pending += rte_pktmbuf_data_len(seg);
+		st->owed += rte_pktmbuf_data_len(seg);
+		st->tail = seg;
+	}
+	echo_credit(pcb, st);
+	return echo_flush(pcb, st);
 }
 
-struct tcp_pcb *setup_tcp_echo_server(int tcp_echo_port)
+static void echo_error(void *arg, err_t err)
 {
-	struct tcp_pcb *echo_tpcb;
+	/* the pcb is gone already */
+	fprintf(stdout, "echo: connection error %d\n", err);
+	if (arg)
+		echo_free_state(arg);
+}
 
-	assert((echo_tpcb = tcp_new()) != NULL);
-	assert(tcp_bind(echo_tpcb, IP_ANY_TYPE, tcp_echo_port) == ERR_OK);
-	assert(tcp_listen(echo_tpcb) == ERR_OK);
-	tcp_accept(echo_tpcb, tcp_echo_accept_handler);
+static err_t echo_accept(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+	struct echo_state *st;
 
-	return echo_tpcb;
+	(void)arg;
+	if (err != ERR_OK || pcb == NULL)
+		return ERR_VAL;
+	st = calloc(1, sizeof(*st));
+	if (st == NULL) {
+		tcp_abort(pcb);
+		return ERR_ABRT;
+	}
+	tcp_arg(pcb, st);
+	tcp_recv(pcb, echo_recv);
+	tcp_sent(pcb, echo_sent);
+	tcp_err(pcb, echo_error);
+	tcp_poll(pcb, echo_poll, 1);	/* every 500 ms */
+	return ERR_OK;
+}
+
+struct tcp_pcb *setup_tcp_echo_server(int port)
+{
+	struct tcp_pcb *pcb = tcp_new();
+
+	if (pcb == NULL)
+		return NULL;
+	if (tcp_bind(pcb, IP_ANY_TYPE, port) != ERR_OK ||
+	    tcp_listen(pcb) != ERR_OK) {
+		tcp_close(pcb);
+		return NULL;
+	}
+	/* inherited by every connection; a client that vanished is found
+	   after two minutes instead of holding its mbufs for good */
+	tcp_nagle_disable(pcb);
+	tcp_set_keepalive(pcb, 60 * 1000, 20 * 1000, 3);
+	tcp_accept(pcb, echo_accept);
+	return pcb;
 }

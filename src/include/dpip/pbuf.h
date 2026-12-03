@@ -28,6 +28,14 @@ void pbuf_realloc(struct rte_mbuf *p, u16_t new_len);
 u32_t pbuf_copy_partial(const struct rte_mbuf *p, void *dataptr, u32_t len,
 			u32_t offset);
 
+/* Whether p's pool is short of mbufs, under an eighth free: nothing is
+   held back then (out-of-order data, fragments), so that reception goes
+   on.  rte_mempool_avail_count() adds up every lcore's cache, so the
+   answer is a sample, taken at most once a millisecond on an lcore. */
+int pbuf_pool_short(const struct rte_mbuf *p);
+/* The next call samples anew (for tests that drain the pool). */
+void pbuf_pool_short_reset(void);
+
 /* Deep copy of the whole chain (headroom not preserved). */
 struct rte_mbuf *pbuf_clone(const struct rte_mbuf *p);
 

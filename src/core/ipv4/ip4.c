@@ -45,6 +45,7 @@
 #include "dpip/netif.h"
 #include "dpip/icmp.h"
 #include "dpip/udp.h"
+#include "dpip/priv/tcp_priv.h"
 #include "dpip/stats.h"
 #include "dpip/prot/udp.h"
 
@@ -289,6 +290,9 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 	switch (IPH_PROTO(iphdr)) {
 	case IP_PROTO_UDP:
 		udp_input(p, inp, &ip_data);
+		break;
+	case IP_PROTO_TCP:
+		tcp_input(p, inp, &ip_data);
 		break;
 	case IP_PROTO_ICMP:
 		icmp_input(p, inp, &ip_data);

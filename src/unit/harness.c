@@ -371,6 +371,30 @@ struct rte_mbuf *test_udp_packet(const ip_addr_t *src, u16_t sport,
 	return p;
 }
 
+struct rte_mbuf *test_tcp_segment(const ip_addr_t *src, u16_t src_port,
+				  const ip_addr_t *dst, u16_t dst_port,
+				  u32_t seq, u32_t ack, u8_t flags, u16_t wnd,
+				  const void *data, u16_t len)
+{
+	struct tcp_hdr *tcph;
+	struct rte_mbuf *p = test_ip_packet(src, dst, IP_PROTO_TCP, TCP_HLEN + len,
+					    (void **)&tcph);
+
+	if (p == NULL)
+		return NULL;
+	memset(tcph, 0, TCP_HLEN);
+	tcph->src_port = rte_cpu_to_be_16(src_port);
+	tcph->dst_port = rte_cpu_to_be_16(dst_port);
+	tcph->sent_seq = rte_cpu_to_be_32(seq);
+	tcph->recv_ack = rte_cpu_to_be_32(ack);
+	TCPH_HDRLEN_FLAGS_SET(tcph, TCP_HLEN / 4, flags);
+	tcph->rx_win = rte_cpu_to_be_16(wnd);
+	if (len)
+		memcpy(tcph + 1, data, len);
+	tcph->cksum = test_transport_cksum(p, IP_PROTO_TCP, TCP_HLEN + len, src, dst);
+	return p;
+}
+
 struct rte_mbuf *test_eth_frame(struct rte_mbuf *p, const struct netif *netif,
 				u16_t ethertype, u16_t vlan)
 {
@@ -430,4 +454,223 @@ void test_ip_input(struct test_netif *tn, struct rte_mbuf *p)
 		ip6_input(p, &tn->netif);
 	else
 		ip4_input(p, &tn->netif);
+}
+
+int test_tcp_decode(const struct rte_mbuf *m, struct test_tcp_info *info)
+{
+	const struct tcp_hdr *tcph;
+	u16_t iplen, ihl, thl, sum, ipsum = 0;
+
+	if (ip_hlen(m) == IP6_HLEN) {
+		const struct rte_ipv6_hdr *iph = rte_pktmbuf_mtod(m, const struct rte_ipv6_hdr *);
+
+		if (rte_pktmbuf_data_len(m) < IP6_HLEN + TCP_HLEN || iph->proto != IP_PROTO_TCP)
+			return -1;
+		ihl = IP6_HLEN;
+		iplen = IP6_HLEN + rte_be_to_cpu_16(iph->payload_len);
+		sum = pseudo_cksum(m, ihl, IP_PROTO_TCP, iplen - ihl, &iph->src_addr,
+				   &iph->dst_addr, 1);
+	} else {
+		const struct rte_ipv4_hdr *iph = rte_pktmbuf_mtod(m, const struct rte_ipv4_hdr *);
+
+		if (rte_pktmbuf_data_len(m) < IP_HLEN + TCP_HLEN || iph->next_proto_id != IP_PROTO_TCP)
+			return -1;
+		ihl = (iph->version_ihl & 0x0f) * 4;
+		iplen = rte_be_to_cpu_16(iph->total_length);
+		sum = pseudo_cksum(m, ihl, IP_PROTO_TCP, iplen - ihl, &iph->src_addr,
+				   &iph->dst_addr, 0);
+		if (!(m->ol_flags & RTE_MBUF_F_TX_IP_CKSUM))
+			ipsum = (u16_t)~ones_sum((const u8_t *)iph, ihl, 0);
+	}
+	/* every segment a test looks at was summed right, unless that was
+	   left to the device */
+	if (ipsum != 0 || (sum != 0 && !(m->ol_flags & RTE_MBUF_F_TX_L4_MASK))) {
+		fprintf(stderr, "FAIL: TCP segment with a bad %s checksum\n",
+			ipsum != 0 ? "IP header" : "TCP");
+		tests_failed++;
+	}
+	tcph = rte_pktmbuf_mtod_offset(m, const struct tcp_hdr *, ihl);
+	thl = TCPH_HDRLEN_BYTES(tcph);
+	info->seq = rte_be_to_cpu_32(tcph->sent_seq);
+	info->ack = rte_be_to_cpu_32(tcph->recv_ack);
+	info->flags = TCPH_FLAGS(tcph);
+	info->wnd = rte_be_to_cpu_16(tcph->rx_win);
+	info->src_port = rte_be_to_cpu_16(tcph->src_port);
+	info->dst_port = rte_be_to_cpu_16(tcph->dst_port);
+	info->len = iplen - ihl - thl;
+	return 0;
+}
+
+void test_tcp_remove_all(void)
+{
+	struct tcp_pcb *pcb;
+
+	while ((pcb = TAILQ_FIRST(&tcp_active_pcbs)) != NULL)
+		tcp_abort(pcb);
+	while ((pcb = TAILQ_FIRST(&tcp_listen_pcbs)) != NULL)
+		tcp_close(pcb);
+	while ((pcb = TAILQ_FIRST(&tcp_tw_pcbs)) != NULL)
+		tcp_abort(pcb);
+}
+
+/* ---- simulated TCP peer ---------------------------------------------- */
+
+static void app_err(void *arg, err_t err)
+{
+	struct test_app *app = arg;
+
+	app->err_calls++;
+	app->last_err = err;
+	app->pcb = NULL;
+}
+
+static err_t app_recv(void *arg, struct tcp_pcb *pcb, struct rte_mbuf *p, err_t err)
+{
+	struct test_app *app = arg;
+
+	(void)err;
+	if (p == NULL) {
+		app->closed++;
+		return ERR_OK;
+	}
+	if (app->recv_bytes + rte_pktmbuf_pkt_len(p) <= sizeof(app->recv_buf))
+		pbuf_copy_partial(p, app->recv_buf + app->recv_bytes,
+				  rte_pktmbuf_pkt_len(p), 0);
+	app->recv_bytes += rte_pktmbuf_pkt_len(p);
+	if (app->hold)
+		app->held += rte_pktmbuf_pkt_len(p);
+	else
+		tcp_recved(pcb, rte_pktmbuf_pkt_len(p));
+	rte_pktmbuf_free(p);
+	return ERR_OK;
+}
+
+static err_t app_sent(void *arg, struct tcp_pcb *pcb, u32_t len)
+{
+	struct test_app *app = arg;
+
+	(void)pcb;
+	app->sent_calls++;
+	app->sent_bytes += len;
+	return ERR_OK;
+}
+
+void test_app_attach(struct test_app *app, struct tcp_pcb *pcb)
+{
+	app->pcb = pcb;
+	tcp_arg(pcb, app);
+	tcp_recv(pcb, app_recv);
+	tcp_sent(pcb, app_sent);
+	tcp_err(pcb, app_err);
+}
+
+static err_t app_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
+{
+	struct test_app *app = arg;
+
+	if (err != ERR_OK)
+		return err;
+	app->accepted++;
+	test_app_attach(app, newpcb);
+	return ERR_OK;
+}
+
+void test_conn_init(struct test_conn *c, struct test_netif *tn,
+		    const char *peer_ip, u16_t peer_port, u16_t local_port)
+{
+	memset(c, 0, sizeof(*c));
+	c->tn = tn;
+	test_ipaddr(&c->peer_ip, peer_ip);
+	c->local_ip = IP_IS_V6(&c->peer_ip) ? &tn->ip6 : &tn->ip;
+	c->peer_port = peer_port;
+	c->local_port = local_port;
+	c->wnd = 65535;
+}
+
+void test_conn_reset(struct test_conn *c)
+{
+	test_tcp_remove_all();
+	test_netif_drop_tx(c->tn);
+	memset(&c->app, 0, sizeof(c->app));
+	c->wnd = 65535;
+}
+
+void test_conn_send_raw(struct test_conn *c, u32_t seq, u32_t ack, u8_t flags,
+			u16_t wnd, const void *data, u16_t len)
+{
+	test_ip_input(c->tn, test_tcp_segment(&c->peer_ip, c->peer_port, c->local_ip,
+					      c->local_port, seq, ack, flags, wnd,
+					      data, len));
+}
+
+void test_conn_send(struct test_conn *c, u8_t flags, const void *data, u16_t len)
+{
+	test_conn_send_raw(c, c->seq, c->ack, flags, c->wnd, data, len);
+	c->seq += len + ((flags & (TCP_SYN | TCP_FIN)) ? 1 : 0);
+}
+
+int test_conn_pop_tx(struct test_conn *c, struct test_tcp_info *info)
+{
+	struct rte_mbuf *m = test_netif_pop_tx(c->tn);
+	int ok;
+
+	if (m == NULL)
+		return 0;
+	ok = test_tcp_decode(m, info) == 0;
+	rte_pktmbuf_free(m);
+	return ok;
+}
+
+int test_conn_drain_tx(struct test_conn *c, u32_t *bytes)
+{
+	struct test_tcp_info info;
+	int n = 0;
+
+	while (test_conn_pop_tx(c, &info)) {
+		u32_t end = info.seq + info.len +
+			    ((info.flags & (TCP_SYN | TCP_FIN)) ? 1 : 0);
+
+		if (TCP_SEQ_GT(end, c->ack))
+			c->ack = end;
+		if (info.len) {
+			n++;
+			if (bytes)
+				*bytes += info.len;
+		}
+	}
+	return n;
+}
+
+err_t test_app_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
+{
+	return app_accept(arg, newpcb, err);
+}
+
+int test_conn_accept(struct test_conn *c, struct tcp_pcb *lpcb)
+{
+	struct test_tcp_info info;
+
+	tcp_arg(lpcb, &c->app);	/* the accept callback attaches this app */
+	tcp_accept(lpcb, app_accept);
+	c->seq = 1000;
+	c->ack = 0;
+	test_conn_send(c, TCP_SYN, NULL, 0);
+	if (!test_conn_pop_tx(c, &info) || info.flags != (TCP_SYN | TCP_ACK))
+		return 0;
+	c->ack = info.seq + 1;
+	test_conn_send(c, TCP_ACK, NULL, 0);
+	return c->app.pcb != NULL && c->app.pcb->state == ESTABLISHED;
+}
+
+struct tcp_pcb *test_conn_open_passive(struct test_conn *c)
+{
+	struct tcp_pcb *lpcb;
+
+	test_conn_reset(c);
+	lpcb = tcp_new();
+	if (lpcb == NULL)
+		return NULL;
+	tcp_bind(lpcb, IP_ANY_TYPE, c->local_port);
+	tcp_listen(lpcb);
+	return test_conn_accept(c, lpcb) ? lpcb : NULL;
 }

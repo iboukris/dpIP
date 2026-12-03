@@ -13,8 +13,8 @@ static void test_pbuf_alloc_headroom(void)
 	TEST_ASSERT(p != NULL, "pbuf_alloc failed");
 	TEST_ASSERT_EQ(rte_pktmbuf_pkt_len(p), 64, "pkt_len");
 	TEST_ASSERT_EQ(rte_pktmbuf_data_len(p), 64, "data_len");
-	TEST_ASSERT(rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR + IP6_HLEN + UDP_HLEN) != NULL,
-		    "room for Ethernet, VLAN, IPv6 and UDP headers");
+	TEST_ASSERT(rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR + IP6_HLEN + TCP_HLEN) != NULL,
+		    "room for Ethernet, VLAN, IPv6 and TCP headers");
 	rte_pktmbuf_free(p);
 }
 

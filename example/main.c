@@ -159,10 +159,12 @@ int main(int argc, char **argv)
 	struct netif netif;
 	ip4_addr_t addr, mask, gw;
 	ip6_addr_t addr6;
-	ip_addr_t udp_proxy_target;
-	u16_t udp_proxy_port, udp_proxy_target_port;
+	ip_addr_t tcp_proxy_target, udp_proxy_target;
+	u16_t http_port, tcp_echo_port, tcp_proxy_port, udp_proxy_port;
+	u16_t tcp_proxy_target_port, udp_proxy_target_port;
 	struct dpip_config config = { 0 };
 	struct rte_mempool *pool;
+	size_t content_len;
 	unsigned in_use, mbufs;
 
 	setbuf(stdout, NULL);
@@ -175,7 +177,13 @@ int main(int argc, char **argv)
 	env_ip4("DPIP_IP4_MASK", &mask);
 	env_ip4("DPIP_IP4_GW", &gw);
 	env_ip6("DPIP_IP6_ADDR", &addr6);
+	content_len = env_uint("CONTENT_LEN", 0, SIZE_MAX, 1);
 	config.max_control_blocks = env_uint("DPIP_MAX_PCBS", 0, UINT_MAX, 16384);
+	http_port = env_port("HTTP_PORT");
+	tcp_echo_port = env_port("TCP_ECHO_PORT");
+	tcp_proxy_port = env_port("TCP_PROXY_PORT");
+	env_ip("TCP_PROXY_TARGET", &tcp_proxy_target);
+	tcp_proxy_target_port = env_port("TCP_PROXY_TARGET_PORT");
 	udp_proxy_port = env_port("UDP_PROXY_PORT");
 	env_ip("UDP_PROXY_TARGET", &udp_proxy_target);
 	udp_proxy_target_port = env_port("UDP_PROXY_TARGET_PORT");
@@ -193,7 +201,16 @@ int main(int argc, char **argv)
 		die("netif_add_ethdev failed");
 	netif_configure(&netif, &addr, &mask, &gw, &addr6);
 	netif_set_default(&netif);
-	if (setup_udp_proxy_server(udp_proxy_port, udp_proxy_target,
+	if (getenv("DPIP_TCP_CC") != NULL &&
+	    tcp_set_default_congestion_control(getenv("DPIP_TCP_CC")) != ERR_OK)
+		die("DPIP_TCP_CC=%s: no such congestion control", getenv("DPIP_TCP_CC"));
+	fprintf(stdout, "TCP congestion control: %s\n", tcp_get_default_congestion_control());
+
+	if (setup_http_server(http_port, content_len) == NULL ||
+	    setup_tcp_echo_server(tcp_echo_port) == NULL ||
+	    setup_tcp_proxy_server(tcp_proxy_port, tcp_proxy_target,
+				   tcp_proxy_target_port) == NULL ||
+	    setup_udp_proxy_server(udp_proxy_port, udp_proxy_target,
 				   udp_proxy_target_port) == NULL)
 		die("cannot start the servers");
 	printf("-- servers started --\n");
