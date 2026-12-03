@@ -23,6 +23,7 @@ int main(int argc, char **argv)
 	test_raw();
 	test_icmp();
 	test_ip_frag();
+	test_forward();
 	test_tcp();
 	test_multicore();
 

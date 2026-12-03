@@ -185,6 +185,11 @@ err_t ip_input(struct rte_mbuf *p, struct netif *inp);
 /* The settings below back to their defaults; called by dpip_init(). */
 void ip_init(void);
 
+/* Forward packets that are not for us (IPv4 and IPv6), including back out
+   the interface they arrived on.  Off by default. */
+void ip_set_forwarding(int on);
+int ip_forwarding(void);
+
 /* The packet being delivered: valid inside a receive callback (udp_recv,
    raw_recv, tcp_recv, tcp_accept), NULL elsewhere.  Gives a wildcard-bound
    pcb the address a datagram was sent to (RFC 1122 4.1.3.5):
@@ -217,6 +222,13 @@ void ip_icmp_unreach(const ip_addr_t *local, u16_t local_port,
 void ip_tx_cksum_l4(struct netif *netif, struct rte_mbuf *p, u8_t proto, u16_t l4_len);
 void ip_tx_cksum_prepare(struct netif *netif, struct rte_mbuf *p, u16_t hlen,
 			 int v6, int fragmenting);
+/* Forwarding: a TCP/UDP checksum the receiving device vouched for without
+   it being in the packet (RTE_MBUF_F_RX_L4_CKSUM_NONE: virtio's NEEDS_CSUM
+   from a guest that offloads it, the field holding the pseudo-header sum)
+   is marked like a transport's own, for ip_tx_cksum_prepare() to have it
+   completed.  p's data is at the IP header, the transport's hlen in; not
+   for a fragment. */
+void ip_forward_cksum_l4(struct rte_mbuf *p, u16_t hlen, int v6, u8_t proto);
 
 #ifdef __cplusplus
 }

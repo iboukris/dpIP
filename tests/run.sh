@@ -31,7 +31,7 @@ export HTTP_PORT=80 CONTENT_LEN=33554432
 export TCP_ECHO_PORT=6060
 export TCP_PROXY_PORT=6767 TCP_PROXY_TARGET=10.123.0.3 TCP_PROXY_TARGET_PORT=7070
 export UDP_PROXY_PORT=6868 UDP_PROXY_TARGET=10.123.0.3 UDP_PROXY_TARGET_PORT=7070
-export DPIP_MAX_PCBS=4096
+export DPIP_FORWARD=1 DPIP_MAX_PCBS=4096
 # the TAP PMD emulates checksum offload: the device side of it gets tested
 export DPIP_CKSUM_OFFLOAD=${DPIP_CKSUM_OFFLOAD:-1}
 
@@ -66,6 +66,8 @@ ip addr add dev $TAP 10.123.0.2/24
 ip addr add dev $TAP 10.123.0.3/24
 ip -6 addr add dev $TAP fc00:1::2/64 nodad
 ip -6 addr add dev $TAP fc00:1::3/64 nodad
+# forwarding tests hairpin packets through dpip back to us
+sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.$TAP.rp_filter=0
 
 # -Z root: inside the user namespace tcpdump cannot drop to its own user.
 tcpdump -Z root -i $TAP -s 256 -U -w "$TESTDIR/$TAP.pcap" >/dev/null 2>&1 &

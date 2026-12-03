@@ -879,6 +879,13 @@ void nd6_input(struct rte_mbuf *p, struct ip_data *ip_data_p, struct netif *inp)
 			const struct lladdr_option *lladdr_opt;
 			ip6_addr_t destination_address, target_address;
 
+			/* a router's routes are not a Redirect's to change
+			   (RFC 4861 8.2) */
+			if (ip_forwarding()) {
+				rte_pktmbuf_free(p);
+				return;
+			}
+
 			/* Check that Redir header fits in packet. */
 			if (rte_pktmbuf_data_len(p) <
 			    sizeof(struct redirect_header)) {
@@ -1443,6 +1450,8 @@ nd6_send_na(struct netif *netif, struct ip_data *ip_data_p,
 	const ip6_addr_t *dest_addr = ip6_current_src_addr(ip_data_p);
 	ip6_addr_t multicast_address;
 
+	if (ip_forwarding())
+		flags |= ND6_FLAG_ROUTER;	/* RFC 4861 7.2.4: we are a router */
 	if (flags & ND6_SEND_FLAG_ALLNODES_DEST) {
 		ip6_addr_set_allnodes_linklocal(&multicast_address);
 		ip6_addr_assign_zone(&multicast_address, IP6_MULTICAST, netif);

@@ -153,6 +153,59 @@ static int ip4_input_accept(struct netif *netif, struct ip_data *ip_data_p)
 	return 0;
 }
 
+/* Forward a packet that is not for us: decrement TTL, refresh the header
+   checksum, route (back out the input netif is allowed) and send,
+   fragmenting if the next hop's MTU requires it.  Consumes p. */
+static void ip4_forward(struct rte_mbuf *p, struct ip_data *ipd)
+{
+	struct ip_hdr *iphdr = rte_pktmbuf_mtod(p, struct ip_hdr *);
+	const ip4_addr_t *dest = ip4_current_dest_addr(ipd);
+	struct netif *netif;
+	int frag;
+
+	if (ip4_addr_islinklocal(dest) || ip4_addr_isloopback(dest) ||
+	    ip4_addr_islinklocal(ip4_current_src_addr(ipd)))
+		goto drop;
+	netif = ip4_route(dest);	/* counts ip.rterr itself */
+	if (netif == NULL) {
+		/* RFC 1812 5.2.7.1 */
+		icmp_dest_unreach(p, ICMP_DUR_NET);
+		goto drop;
+	}
+	if (IPH_TTL(iphdr) <= 1) {
+		icmp_time_exceeded(p, ICMP_TE_TTL);
+		goto drop;
+	}
+	frag = netif->mtu && rte_pktmbuf_pkt_len(p) > netif->mtu;
+	/* before touching the header: the error quotes it as received */
+	if (frag && (IPH_OFFSET(iphdr) & RTE_BE16(DPIP_IP_DF))) {
+		icmp_frag_needed(p, netif->mtu);
+		goto drop;
+	}
+	IPH_TTL_SET(iphdr, IPH_TTL(iphdr) - 1);
+	IPH_CHKSUM_SET(iphdr, 0);
+	IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_IP) {
+		IPH_CHKSUM_SET(iphdr, inet_chksum(iphdr, IPH_HL_BYTES(iphdr)));
+	}
+	/* the payload is somebody else's: only our header for the device,
+	   and a checksum the receiving one left undone */
+	p->ol_flags &= ~RTE_MBUF_F_TX_L4_MASK;
+	if ((IPH_OFFSET(iphdr) & RTE_BE16(DPIP_IP_OFFMASK | DPIP_IP_MF)) == 0)
+		ip_forward_cksum_l4(p, IPH_HL_BYTES(iphdr), 0, IPH_PROTO(iphdr));
+	ip_tx_cksum_prepare(netif, p, IPH_HL_BYTES(iphdr), 0, frag);
+	IP_STATS_INC(ip.xmit);
+	if (frag) {
+		ip4_frag_output(netif, p, dest);
+	} else {
+		netif->output(netif, p, dest);
+	}
+	rte_pktmbuf_free(p);
+	return;
+drop:
+	IP_STATS_INC(ip.drop);
+	rte_pktmbuf_free(p);
+}
+
 static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 {
 	const struct ip_hdr *iphdr;
@@ -262,12 +315,19 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		return ERR_OK;
 	}
 
-	/* packet not for us */
+	/* packet not for us: forward (as is, fragments included) or drop */
 	if (netif == NULL) {
 		DPIP_DEBUGF(IP_DEBUG | DPIP_DBG_TRACE,
 			    ("ip4_input: packet not for us.\n"));
-		IP_STATS_INC(ip.drop);
-		rte_pktmbuf_free(p);
+		/* RFC 1812 5.3.4: not what came as a link-layer broadcast */
+		if (ip_forwarding() && !ethernet_rx_broadcast &&
+		    !ip4_addr_isbroadcast(ip4_current_dest_addr(&ip_data), inp) &&
+		    !ip4_addr_ismulticast(ip4_current_dest_addr(&ip_data))) {
+			ip4_forward(p, &ip_data);
+		} else {
+			IP_STATS_INC(ip.drop);
+			rte_pktmbuf_free(p);
+		}
 		return ERR_OK;
 	}
 	/* fragments are reassembled before delivery */

@@ -340,6 +340,60 @@ static int ip6_input_accept(struct netif *netif, struct ip_data *ip_data_p)
 	return 0;
 }
 
+/* Forward a packet that is not for us.  Routers never fragment IPv6:
+   a packet too big for the next hop gets ICMPv6 Packet Too Big.  The
+   hop limit is decremented; p's data pointer is at the base header.
+   Consumes p. */
+static void ip6_forward(struct rte_mbuf *p, struct ip_data *ipd)
+{
+	struct dpip_ip6_hdr *ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
+	const ip6_addr_t *dest = ip6_current_dest_addr(ipd);
+	struct netif *netif;
+	u16_t mtu;
+	/* RFC 4443 2.4(e): no ICMPv6 error about an ICMPv6 error message */
+	int quiet = IP6H_NEXTH(ip6hdr) == IP6_NEXTH_ICMP6 &&
+		    rte_pktmbuf_data_len(p) > IP6_HLEN &&
+		    rte_pktmbuf_mtod_offset(p, const u8_t *, IP6_HLEN)[0] < 128;
+
+	if (ip6_addr_isany(dest) || ip6_addr_islinklocal(dest) ||
+	    ip6_addr_isloopback(dest) ||
+	    ip6_addr_islinklocal(ip6_current_src_addr(ipd)) ||
+	    ip6_addr_isany(ip6_current_src_addr(ipd)) ||
+	    ip6_addr_isloopback(ip6_current_src_addr(ipd)))
+		goto drop;
+	netif = ip6_route(IP6_ADDR_ANY6, dest);
+	if (netif == NULL) {
+		if (!quiet)
+			icmp6_dest_unreach(p, ipd, ICMP6_DUR_NO_ROUTE);
+		IP6_STATS_INC(ip6.rterr);
+		goto drop;
+	}
+	if (IP6H_HOPLIM(ip6hdr) <= 1) {
+		if (!quiet)
+			icmp6_time_exceeded(p, ipd, ICMP6_TE_HL);
+		goto drop;
+	}
+	mtu = netif_mtu6(netif) ? netif_mtu6(netif) : netif->mtu;
+	if (mtu && rte_pktmbuf_pkt_len(p) > mtu) {
+		if (!quiet)
+			icmp6_packet_too_big(p, ipd, mtu);
+		goto drop;
+	}
+	IP6H_HOPLIM_SET(ip6hdr, IP6H_HOPLIM(ip6hdr) - 1);
+	/* a checksum the receiving device left undone; behind extension
+	   headers it stays so */
+	p->ol_flags &= ~RTE_MBUF_F_TX_L4_MASK;
+	ip_forward_cksum_l4(p, IP6_HLEN, 1, IP6H_NEXTH(ip6hdr));
+	ip_tx_cksum_prepare(netif, p, IP6_HLEN, 1, 0);
+	IP6_STATS_INC(ip6.xmit);
+	netif->output_ip6(netif, p, dest);
+	rte_pktmbuf_free(p);
+	return;
+drop:
+	IP6_STATS_INC(ip6.drop);
+	rte_pktmbuf_free(p);
+}
+
 /* Walks the options of a Hop-by-Hop or Destination Options header of hlen
  * bytes at h.  None is implemented, so each acts by its type's top two
  * bits (RFC 8200 4.2).  Returns nonzero when the packet is to be dropped. */
@@ -552,12 +606,17 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		goto ip6_input_cleanup;
 	}
 
-	/* packet not for us */
+	/* packet not for us: forward or drop */
 	if (netif == NULL) {
 		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_TRACE,
 			    ("ip6_input: packet not for us.\n"));
-		IP6_STATS_INC(ip6.drop);
-		rte_pktmbuf_free(p);
+		if (ip_forwarding() && !ethernet_rx_broadcast &&
+		    !ip6_addr_ismulticast(ip6_current_dest_addr(&ip_data))) {
+			ip6_forward(p, &ip_data);
+		} else {
+			IP6_STATS_INC(ip6.drop);
+			rte_pktmbuf_free(p);
+		}
 		goto ip6_input_cleanup;
 	}
 

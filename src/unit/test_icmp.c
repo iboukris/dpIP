@@ -525,6 +525,16 @@ static void test_icmp6_neighbor_solicitation(void)
 	rte_pktmbuf_free(m);
 	TEST_ASSERT(test_netif_pop_tx(&tn) == NULL, "one advertisement");
 
+	/* as a router (forwarding on) the advertisement says so */
+	ip_set_forwarding(1);
+	test_ip_input(&tn, solicitation(&peer6, &snm, sllao, sizeof(sllao)));
+	ip_set_forwarding(0);
+	m = test_netif_pop_tx(&tn);
+	TEST_ASSERT(m != NULL, "advertisement sent (router)");
+	na = rte_pktmbuf_mtod_offset(m, struct na_header *, IP6_HLEN);
+	TEST_ASSERT_EQ(na->flags, ND6_FLAG_SOLICITED | ND6_FLAG_OVERRIDE | ND6_FLAG_ROUTER, "router flag");
+	rte_pktmbuf_free(m);
+
 	/* the source link-layer option is a must only in a multicast
 	   solicitation (RFC 4861 4.3) */
 	test_ip_input(&tn, solicitation(&peer6, &tn.ip6, NULL, 0));
@@ -1386,8 +1396,9 @@ static void test_icmp6_redirect(void)
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 
-/* A Redirect's Target link-layer address that differs from the one cached
-   replaces it, and the neighbor is to be confirmed again (RFC 4861 8.3). */
+/* A router takes no Redirect (RFC 4861 8.2).  A Redirect's Target
+   link-layer address that differs from the one cached replaces it, and
+   the neighbor is to be confirmed again (8.3). */
 static void test_icmp6_redirect_router_and_moved_target(void)
 {
 	static const u8_t sllao[8] = { ND6_OPTION_TYPE_SOURCE_LLADDR, 1, 2, 0, 0, 0, 0, 0xa };
@@ -1411,6 +1422,12 @@ static void test_icmp6_redirect_router_and_moved_target(void)
 	hw = next_hop(&far);
 	TEST_ASSERT(hw != NULL && memcmp(hw, sllao + 2, 6) == 0, "through the router");
 
+	ip_set_forwarding(1);
+	test_ip_input(&tn, nd_message(&router, &tn.ip6, &rd, sizeof(rd)));
+	ip_set_forwarding(0);
+	hw = next_hop(&far);
+	TEST_ASSERT(hw != NULL && memcmp(hw, sllao + 2, 6) == 0, "a router takes no Redirect");
+	TEST_ASSERT(neighbor(&target) == NULL, "nor caches its target");
 
 	test_ip_input(&tn, nd_message(&router, &tn.ip6, &rd, sizeof(rd)));
 	nc = neighbor(&target);

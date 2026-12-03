@@ -48,6 +48,7 @@
 
 const ip_addr_t ip_addr_any_type = IPADDR_ANY_TYPE_INIT;
 
+static __thread int forwarding;
 static __thread const struct ip_data *current_input;
 
 const struct ip_data *ip_current_input(void)
@@ -58,6 +59,16 @@ const struct ip_data *ip_current_input(void)
 void ip_set_current_input(const struct ip_data *ipd)
 {
 	current_input = ipd;
+}
+
+void ip_set_forwarding(int on)
+{
+	forwarding = on;
+}
+
+int ip_forwarding(void)
+{
+	return forwarding;
 }
 
 static __thread unsigned icmp_error_rate, icmp_error_tokens;	/* set in ip_init */
@@ -90,6 +101,7 @@ int ip_icmp_error_allowed(void)
 
 void ip_init(void)
 {
+	forwarding = 0;
 	ip_icmp_error_rate_set(ICMP_ERROR_RATE);
 }
 
@@ -105,6 +117,28 @@ void ip_tx_cksum_l4(struct netif *netif, struct rte_mbuf *p, u8_t proto, u16_t l
 	else
 		return;
 	p->l4_len = l4_len;
+}
+
+void ip_forward_cksum_l4(struct rte_mbuf *p, u16_t hlen, int v6, u8_t proto)
+{
+	const void *l4h = rte_pktmbuf_mtod_offset(p, const void *, hlen);
+	u16_t len = rte_pktmbuf_data_len(p) - hlen;
+
+	if ((p->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) != RTE_MBUF_F_RX_L4_CKSUM_NONE)
+		return;
+	if (proto == IP_PROTO_TCP) {
+		if (len < TCP_HLEN || TCPH_HDRLEN_BYTES((const struct tcp_hdr *)l4h) < TCP_HLEN)
+			return;
+		p->l4_len = TCPH_HDRLEN_BYTES((const struct tcp_hdr *)l4h);
+		p->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
+	} else if (proto == IP_PROTO_UDP) {
+		/* the TAP PMD says "none" of an IPv4 datagram sent without a
+		   UDP checksum as well */
+		if (len < UDP_HLEN || (!v6 && ((const struct udp_hdr *)l4h)->chksum == 0))
+			return;
+		p->l4_len = UDP_HLEN;
+		p->ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM;
+	}
 }
 
 void ip_tx_cksum_prepare(struct netif *netif, struct rte_mbuf *p, u16_t hlen,
@@ -123,8 +157,12 @@ void ip_tx_cksum_prepare(struct netif *netif, struct rte_mbuf *p, u16_t hlen,
 		p->ol_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
 	if (l4 == 0)
 		return;
-	if (rte_pktmbuf_data_len(p) < hlen + p->l4_len)
-		fragmenting = 1;	/* headers split: no device takes that */
+	/* headers split: no device takes that; and a forwarded packet's mark
+	   (ip_forward_cksum_l4) is not from a transport that asked the netif */
+	if (rte_pktmbuf_data_len(p) < hlen + p->l4_len ||
+	    NETIF_CHECKSUM_ENABLED(netif, l4 == RTE_MBUF_F_TX_TCP_CKSUM ?
+				   NETIF_CHECKSUM_GEN_TCP : NETIF_CHECKSUM_GEN_UDP))
+		fragmenting = 1;
 	cksum = (rte_be16_t *)((u8_t *)iph + hlen +
 			       (l4 == RTE_MBUF_F_TX_TCP_CKSUM ?
 				offsetof(struct rte_tcp_hdr, cksum) :

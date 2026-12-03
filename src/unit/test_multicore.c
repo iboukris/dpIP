@@ -25,6 +25,7 @@ struct instance_result {
 	unsigned cbs_after_fini;	/* worker: control blocks left by dpip_fini() */
 	unsigned err_calls;		/* worker: its client's err callback */
 	int reinit;			/* worker: dpip_init() after dpip_fini() */
+	int forwarding;			/* worker: in that second instance */
 	int icmp_errors;		/* worker: allowed there, of two */
 	struct dpip_timer retry;	/* worker: armed by that callback */
 };
@@ -146,9 +147,11 @@ static int worker(void *arg)
 	dpip_timer_init(&r->retry, retry_fired, NULL);
 	client_connect(r);
 	/* settings are the instance's: the next one starts from the defaults */
+	ip_set_forwarding(1);
 	ip_icmp_error_rate_set(1);
 	dpip_fini();
 	r->reinit = harness_stack_init();
+	r->forwarding = ip_forwarding();
 	r->icmp_errors = ip_icmp_error_allowed() + ip_icmp_error_allowed();
 	udp_remove(kept);
 	dpip_fini();
@@ -179,6 +182,7 @@ static void test_two_instances_concurrently(void)
 	TEST_ASSERT_EQ(mine.netifs, 1, "main saw only its own netif");
 	TEST_ASSERT(netif_list == NULL, "main instance clean afterwards");
 	TEST_ASSERT_EQ(theirs.reinit, 0, "dpip_init again after dpip_fini");
+	TEST_ASSERT(!theirs.forwarding, "a new instance does not forward");
 	TEST_ASSERT_EQ(theirs.icmp_errors, 2, "and has the default ICMP error rate");
 	TEST_ASSERT_EQ(theirs.cbs_after_fini, 0, "dpip_fini freed the worker's control blocks");
 	TEST_ASSERT_EQ(theirs.err_calls, 1, "the reconnect from the err callback was refused");

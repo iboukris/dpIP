@@ -48,6 +48,7 @@ void test_icmp(void);
 void test_tcp(void);
 void test_multicore(void);
 void test_ip_frag(void);
+void test_forward(void);
 void test_timers(void);
 
 #endif /* DPIP_UNIT_TEST_H */

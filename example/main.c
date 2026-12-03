@@ -201,6 +201,7 @@ int main(int argc, char **argv)
 		die("netif_add_ethdev failed");
 	netif_configure(&netif, &addr, &mask, &gw, &addr6);
 	netif_set_default(&netif);
+	ip_set_forwarding(env_uint("DPIP_FORWARD", 0, ULONG_MAX, 0) != 0);
 	if (getenv("DPIP_TCP_CC") != NULL &&
 	    tcp_set_default_congestion_control(getenv("DPIP_TCP_CC")) != ERR_OK)
 		die("DPIP_TCP_CC=%s: no such congestion control", getenv("DPIP_TCP_CC"));
