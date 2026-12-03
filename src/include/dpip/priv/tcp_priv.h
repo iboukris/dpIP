@@ -143,14 +143,14 @@ u32_t tcp_update_rcv_ann_wnd(struct tcp_pcb *pcb);
  * - no previously transmitted data on the connection remains unacknowledged or
  * - the TF_NODELAY flag is set (nagle algorithm turned off for this pcb) or
  * - the only unsent segment is full: with its options (the timestamps come off
- *   every segment's payload) at least pcb->mss bytes long (or there is more
- *   than one unsent segment - with dpIP, this can happen although unsent->len < mss)
+ *   every segment's payload) as long as tcp_write() makes one, tcp_write_mss()
+ *   (or there is more than one unsent segment)
  * - or if we are in fast-retransmit (TF_INFR)
  */
 #define tcp_do_output_nagle(tpcb) ((((tpcb)->unacked == NULL) || \
                             ((tpcb)->flags & (TF_NODELAY | TF_INFR)) || \
                             (((tpcb)->unsent != NULL) && (((tpcb)->unsent->next != NULL) || \
-                              ((tpcb)->unsent->len + DPIP_TCP_OPT_LENGTH((tpcb)->unsent->flags) >= (tpcb)->mss))) || \
+                              ((tpcb)->unsent->len + DPIP_TCP_OPT_LENGTH((tpcb)->unsent->flags) >= tcp_write_mss(tpcb)))) || \
                             ((tcp_sndbuf(tpcb) == 0) || (tcp_sndqueuelen(tpcb) >= TCP_SND_QUEUELEN)) \
                             ) ? 1 : 0)
 
@@ -370,6 +370,15 @@ static inline void tcp_seg_sack(struct tcp_pcb *pcb, struct tcp_seg *seg)
 
 #define TCPWNDSIZE_F       U32_F
 #define TCPWND_MIN16(x)    ((u16_t)((x) > 0xFFFF ? 0xFFFF : (x)))
+
+/* The longest segment tcp_write() builds, options included: never more
+   than half the largest window the peer has announced. */
+static inline u16_t tcp_write_mss(const struct tcp_pcb *pcb)
+{
+	u16_t half = TCPWND_MIN16(pcb->snd_wnd_max / 2);
+
+	return half != 0 && half < pcb->mss ? half : pcb->mss;
+}
 
 #define SND_WND_SCALE(pcb, wnd) (((wnd) << (pcb)->snd_scale))
 #define TCP_WND_MAX(pcb)        ((tcpwnd_size_t)(((pcb)->flags & TF_WND_SCALE) ? TCP_WND : TCPWND_MIN16(TCP_WND)))

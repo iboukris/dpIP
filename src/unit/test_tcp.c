@@ -2087,6 +2087,45 @@ static void test_tcp_nagle_full_segment_with_options(void)
 	test_tcp_remove_all();
 }
 
+/* To a peer whose window never held two segments tcp_write() cuts at half
+   the largest window seen, and that is what Nagle takes for full: measured
+   against the MSS every segment was a small one, and each waited for the
+   ACK of the one before. */
+static void test_tcp_nagle_small_window(void)
+{
+	static char buf[536];
+	struct test_tcp_info info;
+	struct tcp_pcb *lpcb;
+
+	test_conn_reset(&c);
+	c.wnd = 1000;
+	lpcb = tcp_new();
+	tcp_bind(lpcb, IP_ANY_TYPE, c.local_port);
+	tcp_listen(lpcb);
+	tcp_arg(lpcb, &app);
+	tcp_accept(lpcb, test_app_accept);
+	c.seq = 1000;
+	c.ack = 0;
+	test_conn_send(&c, TCP_SYN, NULL, 0);
+	TEST_ASSERT(test_conn_pop_tx(&c, &info) && info.flags == (TCP_SYN | TCP_ACK), "SYN|ACK");
+	c.seq++;
+	c.ack = info.seq + 1;
+	test_conn_send(&c, TCP_ACK, NULL, 0);
+	TEST_ASSERT(app.pcb != NULL && app.pcb->mss > 500, "open, the default MSS");
+	TEST_ASSERT(!tcp_nagle_disabled(app.pcb), "Nagle on");
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 100, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT(test_conn_pop_tx(&c, &info) && info.len == 100, "sent, unacknowledged");
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 500, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT(test_conn_pop_tx(&c, &info) && info.len == 500,
+		    "half the window is a full segment: it goes at once");
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 399, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT(!test_conn_pop_tx(&c, &info), "a smaller one waits");
+	test_tcp_remove_all();
+}
+
 /* BBR over a 20 ms path: pacing from the first ACK, the window growing
    in STARTUP, and a loss that does not halve it -- packet conservation
    for the round, the window from before afterwards. */
@@ -5234,6 +5273,7 @@ static void run_suite(const char *peer)
 	RUN_TEST(test_tcp_ack_not_paced);
 	RUN_TEST(test_tcp_ack_past_nagle);
 	RUN_TEST(test_tcp_nagle_full_segment_with_options);
+	RUN_TEST(test_tcp_nagle_small_window);
 	RUN_TEST(test_tcp_bbr);
 	RUN_TEST(test_tcp_bbr_window_back);
 	RUN_TEST(test_tcp_bbr_keeps_bw_app_limited);

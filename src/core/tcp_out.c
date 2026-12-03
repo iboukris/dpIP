@@ -243,10 +243,7 @@ err_t tcp_write(struct tcp_pcb *pcb, const void *arg, u32_t len, u8_t apiflags)
 		return err;
 	queuelen = pcb->snd_queuelen;
 
-	/* never build segments bigger than half the largest window seen */
-	mss_local = RTE_MIN(pcb->mss, TCPWND_MIN16(pcb->snd_wnd_max / 2));
-	if (mss_local == 0)
-		mss_local = pcb->mss;
+	mss_local = tcp_write_mss(pcb);
 	if (pcb->flags & TF_TIMESTAMP) {
 		optflags = TF_SEG_OPTS_TS;
 		optlen = DPIP_TCP_OPT_LENGTH(TF_SEG_OPTS_TS);
