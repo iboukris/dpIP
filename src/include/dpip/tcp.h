@@ -436,7 +436,7 @@ struct tcp_conn_info {
 
 void tcp_get_info(const struct tcp_pcb *pcb, struct tcp_conn_info *info);
 
-/* Congestion control by name: "reno" (the default) or one
+/* Congestion control by name: "reno", "cubic" (the default) or one
    registered with tcp_cc_register() (tcp_cc.h).  On a listener it goes to
    every connection accepted there; on a connection it takes over at once,
    from the current window.  ERR_VAL for an unknown name. */

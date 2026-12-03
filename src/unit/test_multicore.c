@@ -27,6 +27,7 @@ struct instance_result {
 	int reinit;			/* worker: dpip_init() after dpip_fini() */
 	int forwarding;			/* worker: in that second instance */
 	int icmp_errors;		/* worker: allowed there, of two */
+	const char *cc;			/* worker: its default congestion control */
 	struct dpip_timer retry;	/* worker: armed by that callback */
 };
 
@@ -149,10 +150,12 @@ static int worker(void *arg)
 	/* settings are the instance's: the next one starts from the defaults */
 	ip_set_forwarding(1);
 	ip_icmp_error_rate_set(1);
+	tcp_set_default_congestion_control("reno");
 	dpip_fini();
 	r->reinit = harness_stack_init();
 	r->forwarding = ip_forwarding();
 	r->icmp_errors = ip_icmp_error_allowed() + ip_icmp_error_allowed();
+	r->cc = tcp_get_default_congestion_control();
 	udp_remove(kept);
 	dpip_fini();
 	r->cbs_after_fini = dpip_control_blocks_in_use() + unit_alloc_outstanding;
@@ -184,6 +187,7 @@ static void test_two_instances_concurrently(void)
 	TEST_ASSERT_EQ(theirs.reinit, 0, "dpip_init again after dpip_fini");
 	TEST_ASSERT(!theirs.forwarding, "a new instance does not forward");
 	TEST_ASSERT_EQ(theirs.icmp_errors, 2, "and has the default ICMP error rate");
+	TEST_ASSERT(strcmp(theirs.cc, "cubic") == 0, "and congestion control");
 	TEST_ASSERT_EQ(theirs.cbs_after_fini, 0, "dpip_fini freed the worker's control blocks");
 	TEST_ASSERT_EQ(theirs.err_calls, 1, "the reconnect from the err callback was refused");
 	TEST_ASSERT(!dpip_timer_pending(&theirs.retry), "dpip_fini cancelled the application's timer");

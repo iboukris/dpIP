@@ -1083,7 +1083,7 @@ static void rack_timer_in_recovery(const char *cc)
 
 static void test_tcp_rack_timer_in_recovery(void)
 {
-	rack_timer_in_recovery("reno");
+	rack_timer_in_recovery("cubic");
 }
 
 /* A poll loop that stalls for a second does not get the missed timer
@@ -1401,15 +1401,15 @@ static void test_tcp_rto_in_recovery(void)
 	u32_t base, mss;
 
 	base = 0;	/* set by the helper, unless it fails first */
-	lose_first_of_flight("reno", 20, &base);
+	lose_first_of_flight("cubic", 20, &base);
 	TEST_ASSERT(app.pcb != NULL && (app.pcb->flags & TF_INFR), "in recovery");
 	mss = app.pcb->mss;
-	TEST_ASSERT_EQ(app.pcb->ssthresh, 10 * mss, "recovery's ssthresh");
+	TEST_ASSERT_EQ(app.pcb->ssthresh, 14 * mss, "recovery's ssthresh");
 	TEST_ASSERT(rto_fires(&info), "RTO");
 	TEST_ASSERT(info.seq == base && !test_conn_pop_tx(&c, &info), "the hole again, alone");
 	TEST_ASSERT(!(app.pcb->flags & TF_INFR) && (app.pcb->flags & TF_RTO), "RTO recovery");
 	TEST_ASSERT_EQ(app.pcb->cwnd, mss, "one segment");
-	TEST_ASSERT_EQ(app.pcb->ssthresh, 10 * mss, "no second reduction");
+	TEST_ASSERT_EQ(app.pcb->ssthresh, 14 * mss, "no second reduction");
 	TEST_ASSERT_EQ(app.pcb->undo_cwnd, 20 * mss, "the window before the loss remembered");
 
 	/* the original was only late; then both resends arrive */
@@ -1541,7 +1541,8 @@ static void test_tcp_write_after_loss(void)
 	test_tcp_remove_all();
 }
 
-/* Reno halves the window on a loss. */
+/* Reno halves the window on a loss, CUBIC keeps 0.7 of it (RFC 9438
+   4.6). */
 static void loss_response(const char *cc, u32_t num, u32_t den)
 {
 	u32_t base, mss;
@@ -1558,6 +1559,11 @@ static void loss_response(const char *cc, u32_t num, u32_t den)
 static void test_tcp_cc_reno_loss(void)
 {
 	loss_response("reno", 1, 2);
+}
+
+static void test_tcp_cc_cubic_loss(void)
+{
+	loss_response("cubic", 7, 10);
 }
 
 /* Proportional rate reduction (RFC 9937): in recovery, new data goes out
@@ -2108,9 +2114,9 @@ static void test_tcp_cc_select(void)
 	struct tcp_conn_info ti;
 	struct tcp_pcb *pcb = tcp_new();
 
-	TEST_ASSERT_EQ(strcmp(tcp_get_congestion_control(pcb), "reno"), 0, "default");
+	TEST_ASSERT_EQ(strcmp(tcp_get_congestion_control(pcb), "cubic"), 0, "default");
 	TEST_ASSERT_EQ(tcp_set_congestion_control(pcb, "vegas"), ERR_VAL, "unknown");
-	TEST_ASSERT_EQ(strcmp(tcp_get_congestion_control(pcb), "reno"), 0, "unchanged");
+	TEST_ASSERT_EQ(strcmp(tcp_get_congestion_control(pcb), "cubic"), 0, "unchanged");
 	TEST_ASSERT_EQ(tcp_set_congestion_control(pcb, "reno"), ERR_OK, "reno");
 	TEST_ASSERT_EQ(strcmp(tcp_get_congestion_control(pcb), "reno"), 0, "reno set");
 	tcp_close(pcb);
@@ -5023,6 +5029,7 @@ static void run_suite(const char *peer)
 	RUN_TEST(test_tcp_rto_in_recovery);
 	RUN_TEST(test_tcp_rto_in_newreno_recovery);
 	RUN_TEST(test_tcp_cc_reno_loss);
+	RUN_TEST(test_tcp_cc_cubic_loss);
 	RUN_TEST(test_tcp_prr);
 	RUN_TEST(test_tcp_prr_recover_fs);
 	RUN_TEST(test_tcp_prr_recover_fs_timer);

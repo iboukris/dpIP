@@ -14,12 +14,12 @@
 #include "dpip/tcp_cc.h"
 #include "dpip/priv/tcp_priv.h"
 
-extern const struct tcp_cc_ops tcp_cc_reno;
+extern const struct tcp_cc_ops tcp_cc_reno, tcp_cc_cubic;
 
 static __thread const struct tcp_cc_ops *tcp_cc_algs[TCP_CC_MAX] = {
-	&tcp_cc_reno,
+	&tcp_cc_cubic, &tcp_cc_reno,
 };
-static __thread const struct tcp_cc_ops *tcp_cc_dflt = &tcp_cc_reno;
+static __thread const struct tcp_cc_ops *tcp_cc_dflt = &tcp_cc_cubic;
 
 static const struct tcp_cc_ops *tcp_cc_find(const char *name)
 {
@@ -93,7 +93,7 @@ const char *tcp_get_default_congestion_control(void)
    lcore stays. */
 void tcp_cc_default_reset(void)
 {
-	tcp_cc_dflt = &tcp_cc_reno;
+	tcp_cc_dflt = &tcp_cc_cubic;
 }
 
 /* HyStart++ (RFC 9406 4.3) */
