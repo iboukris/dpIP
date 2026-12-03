@@ -75,6 +75,29 @@ static void test_pbuf_realloc_chain(void)
 	rte_pktmbuf_free(a);
 }
 
+/* More than 64 KB to trim, as a frame with that much behind a short
+   datagram: the count is not taken modulo 65536. */
+static void test_pbuf_realloc_past_64k(void)
+{
+	unsigned before = harness_mbufs_in_use();
+	struct rte_mbuf *a = pbuf_alloc(1000);
+	int i;
+
+	TEST_ASSERT(a != NULL, "alloc");
+	for (i = 0; i < 70; i++) {
+		struct rte_mbuf *b = pbuf_alloc(1000);
+
+		TEST_ASSERT(b != NULL && rte_pktmbuf_chain(a, b) == 0, "chain");
+	}
+	TEST_ASSERT_EQ(rte_pktmbuf_pkt_len(a), 71000, "pkt_len");
+	pbuf_realloc(a, 1500);
+	TEST_ASSERT_EQ(rte_pktmbuf_pkt_len(a), 1500, "trimmed by 69500");
+	TEST_ASSERT_EQ(a->nb_segs, 2, "segments");
+	TEST_ASSERT_EQ(rte_pktmbuf_data_len(a->next), 500, "the second one cut");
+	TEST_ASSERT_EQ(harness_mbufs_in_use(), before + 2, "the rest returned to the pool");
+	rte_pktmbuf_free(a);
+}
+
 static void test_pbuf_copy_partial_chain(void)
 {
 	struct rte_mbuf *a = pbuf_alloc(10);
@@ -207,6 +230,7 @@ void test_pbuf(void)
 	RUN_TEST(test_pbuf_alloc_zero_and_oversize);
 	RUN_TEST(test_pbuf_clone);
 	RUN_TEST(test_pbuf_realloc_chain);
+	RUN_TEST(test_pbuf_realloc_past_64k);
 	RUN_TEST(test_pbuf_copy_partial_chain);
 	RUN_TEST(test_pbuf_copy_partial_large);
 	RUN_TEST(test_inet_chksum);

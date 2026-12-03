@@ -477,20 +477,8 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		return ERR_OK;
 	}
 
-	/* Trim pbuf. This should have been done at the netif layer,
-	 * but we'll do it anyway just to be sure that its done.
-	 * pbuf_realloc() counts in 16 bits, which neither a payload near
-	 * 64 KB with its header nor what trails one that long fits: such a
-	 * packet is whole or it is dropped. */
-	if (rte_pktmbuf_pkt_len(p) > (u32_t) IP6_HLEN + IP6H_PLEN(ip6hdr)) {
-		if (rte_pktmbuf_pkt_len(p) > 0xFFFF) {
-			rte_pktmbuf_free(p);
-			IP6_STATS_INC(ip6.lenerr);
-			IP6_STATS_INC(ip6.drop);
-			return ERR_OK;
-		}
-		pbuf_realloc(p, (u16_t) (IP6_HLEN + IP6H_PLEN(ip6hdr)));
-	}
+	/* what the frame carries behind the packet goes */
+	pbuf_realloc(p, (u32_t) IP6_HLEN + IP6H_PLEN(ip6hdr));
 
 	/* copy IP addresses to aligned ip6_addr_t */
 	ip_addr_copy_from_ip6_packed(ip_data.current_iphdr_dest, IP6HDR_DEST(ip6hdr));

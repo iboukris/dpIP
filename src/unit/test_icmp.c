@@ -372,9 +372,9 @@ static struct rte_mbuf *fenced_packet(const void *data, u16_t len)
 
 /* A packet cut short is dropped before anything past its end is read: the
    fields of a base header that is not all there, the length of an
-   extension header with a single byte.  Nor is one of more than 64 KB
-   trimmed by a length counted in 16 bits: with bytes behind its payload it
-   is dropped, without any it is whole. */
+   extension header with a single byte.  What a frame carries behind the
+   packet is trimmed, more than 64 KB of it too, and the largest payload
+   there is comes through whole. */
 static void test_ip6_truncated(void)
 {
 	static u8_t big[66000];
@@ -384,6 +384,7 @@ static void test_ip6_truncated(void)
 	struct dpip_ip6_hdr *ip6hdr;
 	struct udp_hdr *uh;
 	u8_t pkt[IP6_HLEN + 1];
+	u32_t len;
 
 	memcpy(pkt, rte_pktmbuf_mtod(m, void *), IP6_HLEN);
 	pkt[IP6_HLEN] = IP6_NEXTH_NONE;
@@ -397,11 +398,13 @@ static void test_ip6_truncated(void)
 
 	/* an echo request followed by more than 16 bits can count */
 	m = echo_request(&peer6, &tn.ip6, 8);
+	len = rte_pktmbuf_pkt_len(m);
 	rte_pktmbuf_chain(m, test_mbuf_chain(big, sizeof(big)));
 	ip6_input(m, &tn.netif);
-	TEST_ASSERT_EQ(dpip_stats.ip6.lenerr, lenerr + 4, "64 KB behind the payload: dropped");
-	TEST_ASSERT_EQ(dpip_stats.icmp6.recv, icmp6, "before it is anybody's input");
-	TEST_ASSERT(test_netif_pop_tx(&tn) == NULL, "nothing sent");
+	TEST_ASSERT_EQ(dpip_stats.icmp6.recv, icmp6 + 1, "64 KB behind the payload: delivered");
+	m = test_netif_pop_tx(&tn);
+	TEST_ASSERT(m != NULL && rte_pktmbuf_pkt_len(m) == len, "and answered without them");
+	rte_pktmbuf_free(m);
 
 	/* the largest payload there is, for a port nobody listens on */
 	m = test_udp_packet(&peer6, 4444, &tn.ip6, 9999, NULL, 0);
@@ -417,7 +420,7 @@ static void test_ip6_truncated(void)
 	TEST_ASSERT(m != NULL && rte_pktmbuf_mtod_offset(m, u8_t *, IP6_HLEN)[0] == ICMP6_TYPE_DUR,
 		    "65575 bytes, none to trim: delivered whole");
 	rte_pktmbuf_free(m);
-	TEST_ASSERT_EQ(dpip_stats.ip6.lenerr, lenerr + 4, "no length error");
+	TEST_ASSERT_EQ(dpip_stats.ip6.lenerr, lenerr + 3, "no length error");
 	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
 }
 

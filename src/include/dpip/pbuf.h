@@ -23,7 +23,7 @@ extern "C" {
 struct rte_mbuf *pbuf_alloc(u16_t length);
 
 /* Shrink a chain to new_len bytes, freeing trailing segments. */
-void pbuf_realloc(struct rte_mbuf *p, u16_t new_len);
+void pbuf_realloc(struct rte_mbuf *p, u32_t new_len);
 
 u32_t pbuf_copy_partial(const struct rte_mbuf *p, void *dataptr, u32_t len,
 			u32_t offset);

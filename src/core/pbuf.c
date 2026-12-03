@@ -56,17 +56,18 @@ static u16_t chop_tail(struct rte_mbuf *p)
 	return 0;
 }
 
-void pbuf_realloc(struct rte_mbuf *p, u16_t new_len)
+void pbuf_realloc(struct rte_mbuf *p, u32_t new_len)
 {
-	u16_t shrink;
+	u32_t shrink;
 
 	DPIP_ASSERT("pbuf_realloc: p != NULL", p != NULL);
 	if (new_len >= rte_pktmbuf_pkt_len(p))
 		return;		/* cannot grow */
 
-	shrink = (u16_t)(rte_pktmbuf_pkt_len(p) - new_len);
-	/* rte_pktmbuf_trim only trims within the last segment */
-	while (rte_pktmbuf_trim(p, shrink) < 0)
+	shrink = rte_pktmbuf_pkt_len(p) - new_len;
+	/* rte_pktmbuf_trim only trims within the last segment, and counts in
+	   16 bits; a frame may carry more than that behind its datagram */
+	while (shrink > UINT16_MAX || rte_pktmbuf_trim(p, (u16_t)shrink) < 0)
 		shrink -= chop_tail(p);
 	if (rte_pktmbuf_data_len(rte_pktmbuf_lastseg(p)) == 0)
 		chop_tail(p);
