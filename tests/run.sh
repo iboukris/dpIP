@@ -34,6 +34,8 @@ export UDP_PROXY_PORT=6868 UDP_PROXY_TARGET=10.123.0.3 UDP_PROXY_TARGET_PORT=707
 export DPIP_FORWARD=1 DPIP_MAX_PCBS=4096
 # the TAP PMD emulates checksum offload: the device side of it gets tested
 export DPIP_CKSUM_OFFLOAD=${DPIP_CKSUM_OFFLOAD:-1}
+export DPIP_VLAN_ID=100 DPIP_VLAN_IP4_ADDR=10.123.100.1 DPIP_VLAN_IP4_MASK=255.255.255.0
+export DPIP_VLAN_IP6_ADDR=fc00:100::1
 
 
 cleanup() {
@@ -66,6 +68,11 @@ ip addr add dev $TAP 10.123.0.2/24
 ip addr add dev $TAP 10.123.0.3/24
 ip -6 addr add dev $TAP fc00:1::2/64 nodad
 ip -6 addr add dev $TAP fc00:1::3/64 nodad
+# VLAN 100 sub-interface, matching dpip's DPIP_VLAN_* netif
+ip link add link $TAP name $TAP.100 type vlan id 100
+ip addr add dev $TAP.100 10.123.100.2/24
+ip -6 addr add dev $TAP.100 fc00:100::2/64 nodad
+ip link set $TAP.100 up
 # forwarding tests hairpin packets through dpip back to us
 sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.$TAP.rp_filter=0
 

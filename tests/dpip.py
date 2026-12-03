@@ -13,17 +13,21 @@ import subprocess
 import sys
 import threading
 
-# dpip_app side
+# dpip_app side: an untagged netif and a VLAN 100 sub-interface
 DPIP_V4 = "10.123.0.1"
 DPIP_V6 = "fc00:1::1"
+DPIP_VLAN_V4 = "10.123.100.1"
+DPIP_VLAN_V6 = "fc00:100::1"
 # kernel side (two addresses per family so tests can pick a source)
 CLIENT1_V4, CLIENT2_V4 = "10.123.0.2", "10.123.0.3"
 CLIENT1_V6, CLIENT2_V6 = "fc00:1::2", "fc00:1::3"
-HOSTS = {"v4": DPIP_V4, "v6": DPIP_V6}
+CLIENT_VLAN_V4, CLIENT_VLAN_V6 = "10.123.100.2", "fc00:100::2"
+HOSTS = {"v4": DPIP_V4, "v6": DPIP_V6, "vlan4": DPIP_VLAN_V4, "vlan6": DPIP_VLAN_V6}
 # (client, dpip) address pairs on the same link
 PAIRS = {
     "v4": (CLIENT1_V4, DPIP_V4), "v4-client2": (CLIENT2_V4, DPIP_V4),
     "v6": (CLIENT1_V6, DPIP_V6), "v6-client2": (CLIENT2_V6, DPIP_V6),
+    "vlan4": (CLIENT_VLAN_V4, DPIP_VLAN_V4), "vlan6": (CLIENT_VLAN_V6, DPIP_VLAN_V6),
 }
 
 HTTP_PORT = 80
@@ -319,7 +323,7 @@ def dpip_mac():
     return _dpip_mac
 
 
-def send_frame(packet):
+def send_frame(packet, vlan=None):
     """Put an IPv4/IPv6 packet on the TAP in an Ethernet frame to dpip's MAC,
     bypassing the kernel's routing (any source address goes)."""
     ethertype = 0x86dd if packet[0] >> 4 == 6 else 0x0800
@@ -327,6 +331,8 @@ def send_frame(packet):
     raw.bind((TAP, 0))
     me = raw.getsockname()[4]
     hdr = dpip_mac() + me
+    if vlan is not None:
+        hdr += struct.pack("!HH", 0x8100, vlan)
     raw.send(hdr + struct.pack("!H", ethertype) + packet)
     raw.close()
 

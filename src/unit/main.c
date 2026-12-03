@@ -24,6 +24,7 @@ int main(int argc, char **argv)
 	test_icmp();
 	test_ip_frag();
 	test_forward();
+	test_vlan();
 	test_tcp();
 	test_multicore();
 

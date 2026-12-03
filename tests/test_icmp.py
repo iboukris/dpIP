@@ -17,7 +17,7 @@ def test_ping(src, dst):
     pytest.param(7000, id="5-fragments"),
     pytest.param(11000, id="8-fragments"),
 ])
-@pytest.mark.parametrize("pair", ["v4", "v6"])
+@pytest.mark.parametrize("pair", ["v4", "v6", "vlan4"])
 def test_ping_payload(pair, size):
     """Beyond the MTU the request arrives in fragments, is reassembled, and
     the reply is fragmented again."""

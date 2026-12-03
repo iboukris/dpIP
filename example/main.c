@@ -156,12 +156,12 @@ static void netif_configure(struct netif *netif, const ip4_addr_t *addr,
 
 int main(int argc, char **argv)
 {
-	struct netif netif;
-	ip4_addr_t addr, mask, gw;
-	ip6_addr_t addr6;
+	struct netif netif, vlan_netif;
+	ip4_addr_t addr, mask, gw, vaddr, vmask;
+	ip6_addr_t addr6, vaddr6;
 	ip_addr_t tcp_proxy_target, udp_proxy_target;
 	u16_t http_port, tcp_echo_port, tcp_proxy_port, udp_proxy_port;
-	u16_t tcp_proxy_target_port, udp_proxy_target_port;
+	u16_t tcp_proxy_target_port, udp_proxy_target_port, vlan_id;
 	struct dpip_config config = { 0 };
 	struct rte_mempool *pool;
 	size_t content_len;
@@ -179,6 +179,12 @@ int main(int argc, char **argv)
 	env_ip6("DPIP_IP6_ADDR", &addr6);
 	content_len = env_uint("CONTENT_LEN", 0, SIZE_MAX, 1);
 	config.max_control_blocks = env_uint("DPIP_MAX_PCBS", 0, UINT_MAX, 16384);
+	vlan_id = (u16_t)env_uint("DPIP_VLAN_ID", 0, 4094, 0);
+	if (vlan_id != 0) {
+		env_ip4("DPIP_VLAN_IP4_ADDR", &vaddr);
+		env_ip4("DPIP_VLAN_IP4_MASK", &vmask);
+		env_ip6("DPIP_VLAN_IP6_ADDR", &vaddr6);
+	}
 	http_port = env_port("HTTP_PORT");
 	tcp_echo_port = env_port("TCP_ECHO_PORT");
 	tcp_proxy_port = env_port("TCP_PROXY_PORT");
@@ -201,6 +207,12 @@ int main(int argc, char **argv)
 		die("netif_add_ethdev failed");
 	netif_configure(&netif, &addr, &mask, &gw, &addr6);
 	netif_set_default(&netif);
+	if (vlan_id != 0) {
+		/* the servers bind to IP_ANY_TYPE, so they serve it too */
+		if (netif_add_vlan(&vlan_netif, &netif, vlan_id) == NULL)
+			die("netif_add_vlan failed");
+		netif_configure(&vlan_netif, &vaddr, &vmask, NULL, &vaddr6);
+	}
 	ip_set_forwarding(env_uint("DPIP_FORWARD", 0, ULONG_MAX, 0) != 0);
 	if (getenv("DPIP_TCP_CC") != NULL &&
 	    tcp_set_default_congestion_control(getenv("DPIP_TCP_CC")) != ERR_OK)

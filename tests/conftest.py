@@ -44,9 +44,9 @@ def host(request):
     return dpip.HOSTS[request.param]
 
 
-@pytest.fixture(params=["v4", "v6"])
+@pytest.fixture(params=["v4", "v6", "vlan4", "vlan6"])
 def any_host(request):
-    """Every address dpip serves, both IP versions."""
+    """Every address dpip serves: untagged and VLAN, both IP versions."""
     return dpip.HOSTS[request.param]
 
 

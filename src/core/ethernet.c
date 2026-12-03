@@ -89,6 +89,29 @@ err_t ethernet_input(struct rte_mbuf *p, struct netif *netif)
 	type = ethhdr->ether_type;
 	ethernet_rx_broadcast = rte_is_multicast_ether_addr(&ethhdr->dst_addr);
 
+	/* 802.1Q: a tagged frame (or one the NIC already stripped) goes to
+	   the VLAN sub-interface with that id; nobody there, drop it.  VID 0
+	   only carries a priority: the frame is the parent's. */
+	if (type == RTE_BE16(ETHTYPE_VLAN) || (p->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED)) {
+		u16_t vid;
+
+		if (!(p->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED)) {
+			if (rte_pktmbuf_data_len(p) <= SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR)
+				goto free_and_return;
+			rte_vlan_strip(p);
+			ethhdr = rte_pktmbuf_mtod(p, struct eth_hdr *);
+			type = ethhdr->ether_type;
+		}
+		vid = p->vlan_tci & 0x0fff;
+		if (vid != 0)
+			netif = netif_find_vlan(netif, vid);
+		if (netif == NULL) {
+			LINK_STATS_INC(link.drop);
+			goto free_and_return;
+		}
+	} else if (netif->vlan_id != 0) {
+		goto free_and_return;	/* untagged frame handed to a VLAN netif */
+	}
 	/* another host's frame (the port may be promiscuous): neither ours
 	   to take nor to forward */
 	if (!ethernet_rx_broadcast &&
@@ -153,8 +176,18 @@ ethernet_output(struct netif *netif, struct rte_mbuf *p,
 	struct eth_hdr *ethhdr;
 	u16_t eth_type_be = rte_cpu_to_be_16(eth_type);
 
-	if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR) == NULL)
+	if (netif->vlan_id != 0) {
+		struct rte_vlan_hdr *vh;
+
+		if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR) == NULL)
+			goto pbuf_header_failed;
+		vh = rte_pktmbuf_mtod_offset(p, struct rte_vlan_hdr *, SIZEOF_ETH_HDR);
+		vh->vlan_tci = rte_cpu_to_be_16(netif->vlan_id);
+		vh->eth_proto = eth_type_be;
+		eth_type_be = RTE_BE16(ETHTYPE_VLAN);
+	} else if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR) == NULL) {
 		goto pbuf_header_failed;
+	}
 
 	ethhdr = rte_pktmbuf_mtod(p, struct eth_hdr *);
 	ethhdr->ether_type = eth_type_be;
@@ -166,7 +199,11 @@ ethernet_output(struct netif *netif, struct rte_mbuf *p,
 	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 		    ("ethernet_output: sending packet %p\n", (void *)p));
 
-	p->l2_len = SIZEOF_ETH_HDR;	/* for offloads */
+	p->l2_len = netif->vlan_id != 0 ? SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR
+					 : SIZEOF_ETH_HDR;	/* for offloads */
+	/* a VLAN sub-interface has no driver of its own */
+	if (netif->vlan_parent != NULL)
+		netif = netif->vlan_parent;
 	LINK_STATS_INC(link.xmit);
 	return netif->linkoutput(netif, p);
 

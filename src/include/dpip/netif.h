@@ -141,6 +141,10 @@ struct netif {
 	u8_t ip6_autoconfig_enabled;	/* SLAAC from router advertisements */
 	u8_t rs_count;		/* router solicitations still to send */
 	struct netif_hint *hints;
+	/* 802.1Q: non-zero on a VLAN sub-interface of vlan_parent (the netif
+	   the driver delivers frames to); tagged on output, matched on input */
+	struct netif *vlan_parent;
+	u16_t vlan_id;
 };
 
 #define NETIF_SET_CHECKSUM_CTRL(netif, chksumflags) do { \
@@ -212,6 +216,14 @@ void netif_set_link_callback(struct netif *netif,
 
 
 err_t netif_input(struct rte_mbuf *p, struct netif *inp);
+
+/* Add netif as the 802.1Q sub-interface of parent with VLAN id vid
+   (1..4094): frames tagged vid arriving on parent are its input, and it
+   sends tagged frames through parent's driver.  MAC address, MTU and flags
+   come from parent; addresses are set as on any netif.  Removing parent
+   removes it too.  NULL if vid is invalid or taken. */
+struct netif *netif_add_vlan(struct netif *netif, struct netif *parent, u16_t vid);
+struct netif *netif_find_vlan(const struct netif *parent, u16_t vid);
 
 /** @ingroup netif_ip6 */
 #define netif_ip_addr6(netif, i)  ((const ip_addr_t*)(&((netif)->ip6_addr[i])))

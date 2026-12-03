@@ -151,6 +151,8 @@ struct netif *netif_add(struct netif *netif,
 	netif->link_callback = NULL;
 	netif->remove_callback = NULL;
 	netif->deinit = NULL;
+	netif->vlan_parent = NULL;
+	netif->vlan_id = 0;
 
 	/* remember netif specific state information data */
 	netif->state = state;
@@ -296,8 +298,20 @@ void netif_remove(struct netif *netif)
 {
 	int i;
 
+	struct netif *child;
+
 	if (netif == NULL) {
 		return;
+	}
+
+	/* VLAN sub-interfaces transmit through this one: they go first */
+	for (child = netif_list; child != NULL;) {
+		if (child->vlan_parent == netif) {
+			netif_remove(child);
+			child = netif_list;
+		} else {
+			child = child->next;
+		}
 	}
 
 	if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
@@ -796,5 +810,53 @@ struct netif *netif_find(const char *name)
 	}
 	DPIP_DEBUGF(NETIF_DEBUG,
 		    ("netif_find: didn't find %c%c\n", name[0], name[1]));
+	return NULL;
+}
+
+static err_t vlan_netif_init(struct netif *netif)
+{
+	struct netif *parent = netif->state;
+
+	netif->state = NULL;
+	/* the parent's link: its MAC, whatever an earlier use left here */
+	memcpy(netif->hwaddr, parent->hwaddr, parent->hwaddr_len);
+	netif->hwaddr_len = parent->hwaddr_len;
+	netif->mtu = parent->mtu;	/* netif_add() copies it to mtu6 */
+	netif->flags = parent->flags & (NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP |
+					NETIF_FLAG_ETHERNET);
+	netif->chksum_flags = parent->chksum_flags;	/* same device */
+	netif->output = etharp_output;
+	netif->output_ip6 = ethip6_output;
+	netif->name[0] = 'v';
+	netif->name[1] = 'l';
+	return ERR_OK;
+}
+
+struct netif *netif_add_vlan(struct netif *netif, struct netif *parent, u16_t vid)
+{
+	DPIP_ERROR("netif_add_vlan: no parent", parent != NULL, return NULL);
+	DPIP_ERROR("netif_add_vlan: the parent must be an Ethernet netif with a "
+		   "driver (not itself a VLAN)",
+		   parent->vlan_parent == NULL && parent->linkoutput != NULL &&
+		   (parent->flags & NETIF_FLAG_ETHARP), return NULL);
+	DPIP_ERROR("netif_add_vlan: invalid VLAN id", vid > 0 && vid < 4095,
+		   return NULL);
+	DPIP_ERROR("netif_add_vlan: VLAN id taken",
+		   netif_find_vlan(parent, vid) == NULL, return NULL);
+	if (netif_add_noaddr(netif, parent, vlan_netif_init) == NULL)
+		return NULL;
+	netif->vlan_parent = parent;
+	netif->vlan_id = vid;
+	return netif;
+}
+
+struct netif *netif_find_vlan(const struct netif *parent, u16_t vid)
+{
+	struct netif *n;
+
+	NETIF_FOREACH(n) {
+		if (n->vlan_parent == parent && n->vlan_id == vid)
+			return n;
+	}
 	return NULL;
 }
