@@ -211,7 +211,8 @@ int main(int argc, char **argv)
 	    setup_tcp_proxy_server(tcp_proxy_port, tcp_proxy_target,
 				   tcp_proxy_target_port) == NULL ||
 	    setup_udp_proxy_server(udp_proxy_port, udp_proxy_target,
-				   udp_proxy_target_port) == NULL)
+				   udp_proxy_target_port) == NULL ||
+	    setup_raw_echo_server(253) == NULL)
 		die("cannot start the servers");
 	printf("-- servers started --\n");
 

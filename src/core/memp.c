@@ -7,6 +7,7 @@
 #include "dpip/init.h"
 
 #include "dpip/udp.h"
+#include "dpip/raw.h"
 #include "dpip/tcp.h"
 #include "dpip/etharp.h"
 #include "dpip/priv/tcp_priv.h"
@@ -16,6 +17,7 @@
 
 static const size_t memp_sizes[MEMP_MAX] = {
 	[MEMP_UDP_PCB]   = sizeof(struct udp_pcb),
+	[MEMP_RAW_PCB]   = sizeof(struct raw_pcb),
 	[MEMP_TCP_PCB]   = sizeof(struct tcp_pcb),
 	[MEMP_TCP_SEG]   = sizeof(struct tcp_seg),
 	[MEMP_ARP_QUEUE] = sizeof(struct etharp_q_entry),

@@ -7,6 +7,7 @@
 #include "test.h"
 #include "harness.h"
 
+#include "dpip/raw.h"
 #include "dpip/udp.h"
 
 #include <rte_launch.h>
@@ -137,6 +138,7 @@ static int worker(void *arg)
 	/* something for dpip_fini() to free besides what the run left */
 	udp = udp_new();
 	udp_bind(udp, IP_ANY_TYPE, 7);
+	raw_new(253);	/* never bound, but RAW pcbs are listed from raw_new() */
 	/* and one never bound, which stays the application's to free */
 	kept = udp_new();
 	/* and a client whose err callback dpip_fini() runs */

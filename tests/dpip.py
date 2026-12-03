@@ -33,6 +33,7 @@ TCP_PROXY_PORT = 6767
 UDP_PROXY_PORT = 6868
 BACKEND_ADDR = "10.123.0.3"
 BACKEND_PORT = 7070
+RAW_ECHO_PROTO = 253
 TAP = "dpip0"
 TEMP = os.environ.get("TESTDIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp"))
 
@@ -300,6 +301,22 @@ def send_frame(packet):
     hdr = dpip_mac() + me
     raw.send(hdr + struct.pack("!H", ethertype) + packet)
     raw.close()
+
+
+def raw_roundtrip(proto, payload, src=CLIENT1_V4, dst=DPIP_V4, timeout=5):
+    """Send an IPv4 packet with the given protocol; return the reply payload.
+    The kernel builds the header (and fragments if needed; it refuses to
+    fragment IP_HDRINCL packets)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, proto)
+    s.bind((src, 0))
+    s.settimeout(timeout)
+    s.sendto(payload, (dst, 0))
+    while True:
+        pkt = s.recv(65535)
+        ihl = (pkt[0] & 0x0f) * 4
+        if socket.inet_ntoa(pkt[12:16]) == dst:   # skip our own transmit
+            s.close()
+            return pkt[ihl:]
 
 
 def app_alive():

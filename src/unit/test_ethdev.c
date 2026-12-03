@@ -9,6 +9,7 @@
 
 #include "dpip/ethdev.h"
 #include "dpip/etharp.h"
+#include "dpip/raw.h"
 #include "dpip/udp.h"
 #include "dpip/priv/nd6_priv.h"
 #include "dpip/prot/icmp.h"
@@ -96,7 +97,74 @@ static void test_ethdev_remove_from_callback(void)
 	TEST_ASSERT_EQ(ring_port_remove(port), 0, "port removed");
 }
 
+static u8_t remove_netif_raw_recv(void *arg, struct raw_pcb *pcb,
+				  struct rte_mbuf *p, const ip_addr_t *addr)
+{
+	(void)pcb; (void)p; (void)addr;
+	netif_remove(arg);
+	return 0;	/* not eaten: the stack goes on with the packet */
+}
+
+/* A RAW callback sees an echo request first, removes the netif and leaves
+   the packet to the stack: no reply through the removed netif, and no
+   neighbor looked up on it. */
+static void remove_from_raw_callback(const char *local_s, const char *peer_s)
+{
+	unsigned mbufs = harness_mbufs_in_use();
+	size_t blocks = unit_alloc_outstanding;
+	struct netif netif;
+	struct raw_pcb *pcb;
+	struct rte_mbuf *rx[2], *p;
+	struct eth_addr *eth;
+	const ip4_addr_t *ip;
+	ip_addr_t local, peer;
+	uint16_t port;
+	u8_t *icmp;
+	int v6, i;
+
+	TEST_ASSERT_EQ(ring_netif_add(&netif, &port), 0, "ring port and netif");
+	test_ipaddr(&local, local_s);
+	test_ipaddr(&peer, peer_s);
+	v6 = IP_IS_V6(&local);
+	pcb = raw_new_ip_type(IPADDR_TYPE_ANY, v6 ? IP6_NEXTH_ICMP6 : IP_PROTO_ICMP);
+	raw_bind(pcb, IP_ANY_TYPE);
+	raw_recv(pcb, remove_netif_raw_recv, &netif);
+
+	p = test_ip_packet(&peer, &local, pcb->protocol, 8, (void **)&icmp);
+	memset(icmp, 0, 8);
+	icmp[0] = v6 ? ICMP6_TYPE_EREQ : ICMP_ECHO;
+	*(u16_t *)(icmp + 2) = v6 ? test_transport_cksum(p, IP6_NEXTH_ICMP6, 8, &peer, &local) :
+				    (u16_t)~rte_raw_cksum(icmp, 8);
+	rx[0] = test_eth_frame(p, &netif, v6 ? RTE_ETHER_TYPE_IPV6 : RTE_ETHER_TYPE_IPV4, 0);
+	TEST_ASSERT_EQ(rte_eth_tx_burst(port, 0, rx, 1), 1, "inject");
+	TEST_ASSERT_EQ(netif_ethdev_poll(&netif), 1, "received");
+	TEST_ASSERT(netif.state == NULL, "netif removed");
+	TEST_ASSERT_EQ(rte_eth_rx_burst(port, 0, rx, 2), 0, "nothing transmitted");
+	TEST_ASSERT(etharp_find_addr(&netif, ip_2_ip4(&peer), &eth, &ip) < 0, "no ARP entry");
+	for (i = 0; i < DPIP_ND6_NUM_NEIGHBORS; i++)
+		TEST_ASSERT(neighbor_cache[i].state == ND6_NO_ENTRY || neighbor_cache[i].netif != &netif,
+			    "no neighbor entry");
+
+	raw_remove(pcb);
+	TEST_ASSERT_EQ(ring_port_remove(port), 0, "port removed");
+	/* a pending entry would hold the reply and a queue block */
+	TEST_ASSERT_EQ(harness_mbufs_in_use(), mbufs, "no mbuf held");
+	TEST_ASSERT_EQ(unit_alloc_outstanding, blocks, "no control block held");
+}
+
+static void test_ethdev_remove_from_raw_callback_ipv4(void)
+{
+	remove_from_raw_callback("192.168.7.1", "192.168.7.2");
+}
+
+static void test_ethdev_remove_from_raw_callback_ipv6(void)
+{
+	remove_from_raw_callback("fc00:7::1", "fc00:7::2");
+}
+
 void test_ethdev(void)
 {
 	RUN_TEST(test_ethdev_remove_from_callback);
+	RUN_TEST(test_ethdev_remove_from_raw_callback_ipv4);
+	RUN_TEST(test_ethdev_remove_from_raw_callback_ipv6);
 }

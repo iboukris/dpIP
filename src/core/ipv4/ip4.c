@@ -45,6 +45,7 @@
 #include "dpip/netif.h"
 #include "dpip/icmp.h"
 #include "dpip/udp.h"
+#include "dpip/raw.h"
 #include "dpip/priv/tcp_priv.h"
 #include "dpip/stats.h"
 #include "dpip/prot/udp.h"
@@ -157,6 +158,7 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 	struct netif *netif;
 	u16_t iphdr_hlen;
 	u16_t iphdr_len;
+	raw_input_state_t raw_status;
 	enum dpip_rx_cksum rx;
 	struct ip_data ip_data = { 0 };	/* the v6 header pointer tells the version apart */
 
@@ -285,6 +287,16 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 	ip_data.current_ip_header_tot_len = iphdr_hlen;
 
 	ip_set_current_input(&ip_data);
+	raw_status = raw_input(p, inp, IPH_PROTO(iphdr));
+	if (raw_status == RAW_INPUT_EATEN)
+		return ERR_OK;
+	/* a callback that left the packet may have removed its netif: no
+	   reply through that, nor a neighbor looked up on it */
+	if (raw_status == RAW_INPUT_DELIVERED &&
+	    (!netif_is_added(inp) || !netif_is_added(netif))) {
+		rte_pktmbuf_free(p);
+		return ERR_OK;
+	}
 	rte_pktmbuf_adj(p, iphdr_hlen);	/* Move to payload, no check necessary. */
 
 	switch (IPH_PROTO(iphdr)) {
@@ -298,16 +310,18 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		icmp_input(p, inp, &ip_data);
 		break;
 	default:
-		rte_pktmbuf_prepend(p, (s16_t) iphdr_hlen);	/* Move to ip header, no check necessary. */
-		icmp_dest_unreach(p, ICMP_DUR_PROTO);
+		if (raw_status != RAW_INPUT_DELIVERED) {
+			rte_pktmbuf_prepend(p, (s16_t) iphdr_hlen);	/* Move to ip header, no check necessary. */
+			icmp_dest_unreach(p, ICMP_DUR_PROTO);
 
-		DPIP_DEBUGF(IP_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
-			    ("Unsupported transport protocol %"
-			     U16_F "\n",
-			     (u16_t) IPH_PROTO(iphdr)));
+			DPIP_DEBUGF(IP_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
+				    ("Unsupported transport protocol %"
+				     U16_F "\n",
+				     (u16_t) IPH_PROTO(iphdr)));
 
-		IP_STATS_INC(ip.proterr);
-		IP_STATS_INC(ip.drop);
+			IP_STATS_INC(ip.proterr);
+			IP_STATS_INC(ip.drop);
+		}
 		rte_pktmbuf_free(p);
 		break;
 	}

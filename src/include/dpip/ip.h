@@ -52,7 +52,8 @@ extern "C" {
 #endif
 
 /* Passed as the destination to ip_output_if(): the IP
-   header is already in the mbuf (ICMP replies built in place). */
+   header is already in the mbuf (RAW with IP_HDRINCL, ICMP replies built
+   in place). */
 #define DPIP_IP_HDRINCL  NULL
 
 /* Headers are prepended into p in place: refused while somebody else (a
@@ -185,7 +186,7 @@ err_t ip_input(struct rte_mbuf *p, struct netif *inp);
 void ip_init(void);
 
 /* The packet being delivered: valid inside a receive callback (udp_recv,
-   tcp_recv, tcp_accept), NULL elsewhere.  Gives a wildcard-bound
+   raw_recv, tcp_recv, tcp_accept), NULL elsewhere.  Gives a wildcard-bound
    pcb the address a datagram was sent to (RFC 1122 4.1.3.5):
    ip_current_dest_addr(ip_current_input()). */
 const struct ip_data *ip_current_input(void);

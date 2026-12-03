@@ -16,6 +16,7 @@
 #include "dpip/etharp.h"
 #include "dpip/nd6.h"
 #include "dpip/udp.h"
+#include "dpip/raw.h"
 
 RTE_LOG_REGISTER(dpip_logtype, dpip, NOTICE);
 
@@ -45,6 +46,7 @@ int dpip_init(const struct dpip_config *config)
 	nd6_init();
 	tcp_init();
 	udp_init();
+	raw_init();
 	err = sys_timeouts_init();
 	if (err != 0)
 		goto fail;
@@ -60,6 +62,7 @@ void dpip_fini(void)
 	/* connections first, while the interfaces can still carry their RSTs */
 	tcp_fini();
 	udp_fini();
+	raw_fini();
 	while (netif_list != NULL)
 		netif_remove(netif_list);
 	sys_timeouts_fini();

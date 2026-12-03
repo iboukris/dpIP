@@ -4,7 +4,7 @@
  *
  * Compile-time configuration.  Everything here is a tunable with a sane
  * server default; feature selection is fixed (IPv4+IPv6, ARP/ND, ICMP,
- * TCP with SACK/timestamps/window scaling, UDP).
+ * TCP with SACK/timestamps/window scaling, UDP, RAW).
  */
 
 #ifndef DPIP_HDR_OPT_H

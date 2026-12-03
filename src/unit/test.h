@@ -43,6 +43,7 @@ void test_ip4_addr(void);
 void test_etharp(void);
 void test_ethdev(void);
 void test_udp(void);
+void test_raw(void);
 void test_icmp(void);
 void test_tcp(void);
 void test_multicore(void);

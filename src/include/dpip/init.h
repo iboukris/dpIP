@@ -41,7 +41,8 @@ int dpip_init(const struct dpip_config *config);
    on, in those err callbacks too.  A UDP or TCP pcb the application
    created and never bound (udp_connect(), udp_send*() and tcp_connect()
    bind it) is still its own to free, also after the lcore calls
-   dpip_init() again if that keeps the allocator.  Not from a callback
+   dpip_init() again if that keeps the allocator; RAW pcbs are on the
+   stack's list from raw_new() and are always freed.  Not from a callback
    the stack runs. */
 void dpip_fini(void);
 

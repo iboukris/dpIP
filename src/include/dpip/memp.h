@@ -15,6 +15,7 @@ extern "C" {
    allocates at run time is one of these. */
 typedef enum {
 	MEMP_UDP_PCB,
+	MEMP_RAW_PCB,
 	MEMP_TCP_PCB,
 	MEMP_TCP_SEG,
 	MEMP_ARP_QUEUE,

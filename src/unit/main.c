@@ -20,6 +20,7 @@ int main(int argc, char **argv)
 	test_etharp();
 	test_ethdev();
 	test_udp();
+	test_raw();
 	test_icmp();
 	test_tcp();
 	test_multicore();

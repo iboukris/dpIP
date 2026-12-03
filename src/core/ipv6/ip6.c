@@ -48,6 +48,7 @@
 #include "dpip/ip6_addr.h"
 #include "dpip/icmp6.h"
 #include "dpip/udp.h"
+#include "dpip/raw.h"
 #include "dpip/priv/tcp_priv.h"
 #include "dpip/nd6.h"
 #include "dpip/debug.h"
@@ -378,6 +379,7 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 	struct netif *netif;
 	const u8_t *nexth;
 	u16_t hlen, hlen_tot;	/* the current header length */
+	raw_input_state_t raw_status;
 	struct ip_data ip_data = { 0 };
 
 	IP6_STATS_INC(ip6.recv);
@@ -701,11 +703,24 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 	/* send to upper layers */
 	ip_data.current_ip_header_tot_len = hlen_tot;
 
+	/* p points to IPv6 header again for raw_input. */
+	rte_pktmbuf_prepend(p, hlen_tot);
+	/* raw input did not eat the packet? */
 	ip_set_current_input(&ip_data);
-	/* p points to the payload (past every extension header) */
-	switch (*nexth) {
-	case IP6_NEXTH_NONE:
+	raw_status = raw_input(p, inp, *nexth);
+	/* a callback that left the packet may have removed its netif: no
+	   reply through that, nor a neighbor looked up on it */
+	if (raw_status == RAW_INPUT_DELIVERED &&
+	    (!netif_is_added(inp) || !netif_is_added(netif))) {
 		rte_pktmbuf_free(p);
+		goto ip6_input_cleanup;
+	}
+	if (raw_status != RAW_INPUT_EATEN) {
+		/* Point to payload (past every extension header). */
+		rte_pktmbuf_adj(p, hlen_tot);
+		switch (*nexth) {
+		case IP6_NEXTH_NONE:
+			rte_pktmbuf_free(p);
 		break;
 	case IP6_NEXTH_UDP:
 		udp_input(p, inp, &ip_data);
@@ -714,20 +729,27 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 		tcp_input(p, inp, &ip_data);
 		break;
 	case IP6_NEXTH_ICMP6:
-		icmp6_input(p, inp, &ip_data);
-		break;
-	default:
-		/* p points to IPv6 header again for the error */
-		rte_pktmbuf_prepend(p, hlen_tot);
-		icmp6_param_problem(p, &ip_data, ICMP6_PP_HEADER, nexth);
-		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
-			    ("ip6_input: Unsupported transport protocol %"
-			     U16_F "\n",
-			     (u16_t) IP6H_NEXTH(ip6hdr)));
-		IP6_STATS_INC(ip6.proterr);
-		IP6_STATS_INC(ip6.drop);
-		rte_pktmbuf_free(p);
-		break;
+			icmp6_input(p, inp, &ip_data);
+			break;
+		default:
+			if (raw_status == RAW_INPUT_DELIVERED) {
+				/* @todo: ipv6 mib in-delivers? */
+			} else
+			{
+				/* p points to IPv6 header again for raw_input. */
+				rte_pktmbuf_prepend(p, hlen_tot);
+				icmp6_param_problem(p, &ip_data,
+						    ICMP6_PP_HEADER, nexth);
+				DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
+					    ("ip6_input: Unsupported transport protocol %"
+					     U16_F "\n",
+					     (u16_t) IP6H_NEXTH(ip6hdr)));
+				IP6_STATS_INC(ip6.proterr);
+				IP6_STATS_INC(ip6.drop);
+			}
+			rte_pktmbuf_free(p);
+			break;
+		}
 	}
 
  ip6_input_cleanup:

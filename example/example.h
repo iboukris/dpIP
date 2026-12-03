@@ -24,6 +24,7 @@
 #include <dpip/etharp.h>
 #include <dpip/tcp.h>
 #include <dpip/udp.h>
+#include <dpip/raw.h>
 #include <dpip/timeouts.h>
 
 #include <dpip/ethernet.h>
@@ -36,6 +37,7 @@ struct tcp_pcb *setup_tcp_proxy_server(int tcp_proxy_port, ip_addr_t tcp_proxy_t
 				       int tcp_proxy_target_port);
 struct udp_pcb *setup_udp_proxy_server(int udp_proxy_port, ip_addr_t udp_proxy_target,
 				       int udp_proxy_target_port);
+struct raw_pcb *setup_raw_echo_server(u8_t proto);
 /* Release the UDP proxy's flows (and their pcbs) before dpip_fini(). */
 void teardown_udp_proxy_server(void);
 

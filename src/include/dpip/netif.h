@@ -163,6 +163,10 @@ struct netif *netif_add(struct netif *netif,
 void netif_set_addr(struct netif *netif, const ip4_addr_t * ipaddr,
 		    const ip4_addr_t * netmask, const ip4_addr_t * gw);
 void netif_remove(struct netif *netif);
+/* Still added?  For the stack to ask after an application's callback,
+   which may netif_remove() the netif its packet came in on; the pointer
+   is only compared. */
+int netif_is_added(const struct netif *netif);
 
 /* The netif named name[0] name[1] num, as in "ed0"; NULL if none. */
 struct netif *netif_find(const char *name);

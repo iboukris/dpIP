@@ -58,6 +58,7 @@
 #include "dpip/sys.h"
 #include "dpip/ip.h"
 #include "dpip/udp.h"
+#include "dpip/raw.h"
 
 #include "dpip/ethernet.h"
 
@@ -214,6 +215,7 @@ netif_do_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
 	tcp_netif_ip_addr_changed(old_addr, new_addr);
 	udp_netif_ip_addr_changed(old_addr, new_addr);
+	raw_netif_ip_addr_changed(old_addr, new_addr);
 }
 
 static void
@@ -348,6 +350,17 @@ void netif_remove(struct netif *netif)
 		netif->deinit(netif);
 	}
 	DPIP_DEBUGF(NETIF_DEBUG, ("netif_remove: removed netif\n"));
+}
+
+int netif_is_added(const struct netif *netif)
+{
+	const struct netif *n;
+
+	NETIF_FOREACH(n) {
+		if (n == netif)
+			return 1;
+	}
+	return 0;
 }
 
 /**

@@ -27,7 +27,8 @@ include src/Makefile
 # example app
 EXAMPLE_SRCS = example/main.c example/http_server.c \
                example/tcp_echo_server.c example/tcp_proxy_server.c \
-               example/udp_proxy_server.c
+               example/udp_proxy_server.c \
+               example/raw_echo_server.c
 EXAMPLE_OBJS = $(EXAMPLE_SRCS:.c=.o)
 
 # unit test binary
