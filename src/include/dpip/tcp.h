@@ -436,7 +436,7 @@ struct tcp_conn_info {
 
 void tcp_get_info(const struct tcp_pcb *pcb, struct tcp_conn_info *info);
 
-/* Congestion control by name: "reno", "cubic" (the default) or one
+/* Congestion control by name: "reno", "cubic" (the default), "bbr" or one
    registered with tcp_cc_register() (tcp_cc.h).  On a listener it goes to
    every connection accepted there; on a connection it takes over at once,
    from the current window.  ERR_VAL for an unknown name. */
@@ -447,7 +447,7 @@ err_t tcp_set_default_congestion_control(const char *name);
 const char *tcp_get_default_congestion_control(void);
 
 /* Pacing: segments leave spread over time at the pacing rate instead of
-   in bursts as ACKs open the window.  Off by default:
+   in bursts as ACKs open the window.  BBR always paces; with reno or cubic
    tcp_set_pacing() turns it on, at twice the window per RTT in slow start
    and 1.2 times after (as Linux).  tcp_set_max_pacing_rate() caps the
    rate whatever the algorithm (bytes/s, 0 for none), which also paces a

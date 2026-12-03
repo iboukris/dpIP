@@ -17,8 +17,8 @@
  * pcb->pacing_rate itself, in recovery too, and the stack leaves both
  * alone (no PRR, no window inflation without SACK).
  *
- * Built in: "reno" (RFC 5681 with byte counting, RFC 3465) and "cubic"
- * (RFC 9438), the default.  tcp_cc_register() adds
+ * Built in: "reno" (RFC 5681 with byte counting, RFC 3465), "cubic"
+ * (RFC 9438), the default, and "bbr" (BBR v1).  tcp_cc_register() adds
  * one to the calling lcore's instance; tcp_set_congestion_control()
  * (tcp.h) picks one per connection, and a listener's choice goes to the
  * connections it accepts.

@@ -1086,6 +1086,11 @@ static void test_tcp_rack_timer_in_recovery(void)
 	rack_timer_in_recovery("cubic");
 }
 
+static void test_tcp_bbr_rack_timer_in_recovery(void)
+{
+	rack_timer_in_recovery("bbr");
+}
+
 /* A poll loop that stalls for a second does not get the missed timer
    ticks replayed back to back: one tcp_tmr run, not four -- four take a
    connection through its RTO in microseconds. */
@@ -1883,6 +1888,11 @@ static void test_tcp_handshake_data_paced(void)
 	handshake_data_paced("reno");
 }
 
+static void test_tcp_bbr_handshake_data_paced(void)
+{
+	handshake_data_paced("bbr");
+}
+
 /* A rate can change before the gap it booked has passed: one segment
    books a second at most, and a quantum is no more than that.  At 100 B/s
    three segments left at once and the fourth was due 44 s later. */
@@ -2074,6 +2084,182 @@ static void test_tcp_nagle_full_segment_with_options(void)
 	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, full - 1, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
 	tcp_output(app.pcb);
 	TEST_ASSERT(!test_conn_pop_tx(&c, &info), "a byte short of full waits");
+	test_tcp_remove_all();
+}
+
+/* BBR over a 20 ms path: pacing from the first ACK, the window growing
+   in STARTUP, and a loss that does not halve it -- packet conservation
+   for the round, the window from before afterwards. */
+static void test_tcp_bbr(void)
+{
+	static char buf[120 * 1460];
+	struct test_tcp_info info;
+	struct tcp_conn_info ti;
+	u32_t base, mss, iw, acked, sent, cwnd;
+	int round;
+
+	TEST_ASSERT(accept_with_options(sack_perm, sizeof(sack_perm), 20 * 1000), "open");
+	TEST_ASSERT_EQ(tcp_set_congestion_control(app.pcb, "bbr"), ERR_OK, "bbr");
+	tcp_nagle_disable(app.pcb);
+	mss = app.pcb->mss;
+	base = c.ack;
+	iw = app.pcb->cwnd;
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 120 * mss, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	/* three rounds, each acknowledged whole after 20 ms */
+	acked = 0;
+	for (round = 0; round < 3; round++) {
+		uint64_t end = sys_now_us() + 20 * 1000;
+
+		sent = acked;
+		do {	/* what the window lets out, as the pacer releases it */
+			sys_check_timeouts();
+			while (test_conn_pop_tx(&c, &info))
+				sent = RTE_MAX(sent, info.seq + info.len - base);
+		} while (sys_now_us() < end);
+		c.ack = base + sent;
+		test_conn_send(&c, TCP_ACK, NULL, 0);
+		acked = sent;
+		TEST_ASSERT(app.pcb->pacing_rate > 0, "paced");
+	}
+	tcp_get_info(app.pcb, &ti);
+	TEST_ASSERT_EQ(strcmp(ti.cc, "bbr"), 0, "reported");
+	TEST_ASSERT(ti.cwnd >= 3 * iw, "STARTUP grows the window");
+	TEST_ASSERT(ti.pacing_rate > 0, "pacing rate reported");
+
+	/* a loss: the first segment of what is out goes missing */
+	test_netif_drop_tx(&tn);
+	cwnd = app.pcb->cwnd;
+	TEST_ASSERT(app.pcb->unacked != NULL, "a flight out");
+	{
+		u32_t hole = rte_be_to_cpu_32(app.pcb->unacked->tcphdr->sent_seq);
+		u32_t nxt = app.pcb->snd_nxt;
+
+		c.ack = hole;
+		spin_us(20 * 1000);
+		{	/* the pacer releases the window */
+			uint64_t end = sys_now_us() + 20 * 1000;
+
+			while (sys_now_us() < end)
+				sys_check_timeouts();
+			test_netif_drop_tx(&tn);
+			nxt = app.pcb->snd_nxt;
+		}
+		TEST_ASSERT(nxt - hole >= 4 * mss, "four or more out");
+		send_sack(hole + mss, nxt);
+		TEST_ASSERT(app.pcb->flags & TF_INFR, "recovery");
+		TEST_ASSERT(app.pcb->cwnd >= cwnd / 2, "not halved by the loss");
+		c.ack = nxt;
+		test_conn_send(&c, TCP_ACK, NULL, 0);
+		TEST_ASSERT(!(app.pcb->flags & TF_INFR), "recovered");
+		TEST_ASSERT(app.pcb->cwnd >= cwnd, "the window from before");
+	}
+	test_netif_drop_tx(&tn);
+	test_tcp_remove_all();
+}
+
+/* BBR keeps its window through a loss a tail loss probe repaired (a
+   one-step reduction: Linux's CWR) and gets it back when an RTO episode
+   ends -- not a window rebuilt from the few segments of the last ACK. */
+static void test_tcp_bbr_window_back(void)
+{
+	static char buf[8 * 1460];
+	struct test_tcp_info info;
+	struct tcp_conn_info ti;
+	u32_t base, mss, cwnd;
+
+	TEST_ASSERT(accept_with_options(sack_perm, sizeof(sack_perm), 0), "open");
+	TEST_ASSERT_EQ(tcp_set_congestion_control(app.pcb, "bbr"), ERR_OK, "bbr");
+	tcp_nagle_disable(app.pcb);
+	mss = app.pcb->mss;
+	base = c.ack;
+
+	/* eight out, the last two unacknowledged: the probe resends the last */
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 8 * mss, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT_EQ(test_conn_drain_tx(&c, NULL), 8, "flight");
+	c.ack = base + 6 * mss;
+	test_conn_send(&c, TCP_ACK, NULL, 0);
+	cwnd = app.pcb->cwnd;
+	TEST_ASSERT(run_timers_until_tx(&info, 100 * 1000), "probe sent");
+	TEST_ASSERT_EQ(info.seq, base + 7 * mss, "the last segment probes");
+	/* new data after it, and an ACK past both: the probe repaired a loss */
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, mss, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT(test_conn_pop_tx(&c, &info) && info.seq == base + 8 * mss, "sent");
+	c.ack = base + 9 * mss;
+	test_conn_send(&c, TCP_ACK, NULL, 0);
+	tcp_get_info(app.pcb, &ti);
+	TEST_ASSERT_EQ(ti.tlps, 1, "one probe");
+	TEST_ASSERT(app.pcb->cwnd >= cwnd, "the window kept");
+
+	/* an RTO resends one segment; the ACK for all ends the episode */
+	cwnd = app.pcb->cwnd;
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 3 * mss, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	TEST_ASSERT_EQ(test_conn_drain_tx(&c, NULL), 3, "flight");
+	TEST_ASSERT(rto_fires(&info) && info.seq == base + 9 * mss, "RTO");
+	TEST_ASSERT_EQ(app.pcb->cwnd, mss, "one segment");
+	c.ack = base + 12 * mss;
+	test_conn_send(&c, TCP_ACK, NULL, 0);
+	TEST_ASSERT(!(app.pcb->flags & TF_RTO), "RTO episode over");
+	TEST_ASSERT(app.pcb->cwnd >= cwnd, "the window from before");
+	test_netif_drop_tx(&tn);
+	test_tcp_remove_all();
+}
+
+/* BBR's bandwidth outlives rounds that had little to send: a bulk transfer
+   through a bottleneck of 20 segments per 2 ms fills the pipe, then twelve
+   100-byte exchanges, a round each.  Their samples are application-limited
+   and below the model: it stays, and the next bulk transfer is paced by it
+   -- not by the 50 KB/s of the exchanges, once ten rounds had emptied the
+   filter. */
+static void test_tcp_bbr_keeps_bw_app_limited(void)
+{
+	enum { NSEG = 170 };
+	static char buf[NSEG * 1460];
+	struct test_tcp_info info;
+	u32_t base, mss, sent = 0, acked = 0;
+	uint64_t rate;
+	int i;
+
+	TEST_ASSERT(accept_with_options(sack_perm, sizeof(sack_perm), 1000), "open");
+	TEST_ASSERT_EQ(tcp_set_congestion_control(app.pcb, "bbr"), ERR_OK, "bbr");
+	tcp_nagle_disable(app.pcb);
+	mss = app.pcb->mss;
+	base = c.ack;
+	c.wnd = (u16_t)(20 * mss);	/* the bottleneck */
+	TEST_ASSERT_EQ(tcp_write(app.pcb, buf, NSEG * mss, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+	tcp_output(app.pcb);
+	for (i = 0; i < 100 && acked < NSEG * mss; i++) {
+		uint64_t end = sys_now_us() + 2000;
+
+		do {
+			sys_check_timeouts();
+			while (test_conn_pop_tx(&c, &info))
+				sent = RTE_MAX(sent, info.seq + info.len - base);
+		} while (sys_now_us() < end);
+		c.ack = base + sent;
+		test_conn_send(&c, TCP_ACK, NULL, 0);
+		acked = sent;
+	}
+	TEST_ASSERT_EQ(acked, NSEG * mss, "bulk delivered");
+	rate = app.pcb->pacing_rate;
+	TEST_ASSERT(rate > 0, "paced");
+
+	for (i = 0; i < 12; i++) {
+		TEST_ASSERT_EQ(tcp_write(app.pcb, buf, 100, TCP_WRITE_FLAG_COPY), ERR_OK, "write");
+		tcp_output(app.pcb);
+		TEST_ASSERT(test_conn_pop_tx(&c, &info) || run_timers_until_tx(&info, 500 * 1000),
+			    "sent");
+		spin_us(2000);
+		c.ack = info.seq + info.len;
+		test_conn_send(&c, TCP_ACK, NULL, 0);
+	}
+	/* the gain of the cycle's phase may differ: 3/4 against 5/4 at worst */
+	TEST_ASSERT(app.pcb->pacing_rate >= rate / 2, "the bulk transfer's bandwidth kept");
+	c.wnd = 65535;
+	test_netif_drop_tx(&tn);
 	test_tcp_remove_all();
 }
 
@@ -5018,6 +5204,7 @@ static void run_suite(const char *peer)
 	RUN_TEST(test_tcp_rack_reorder_window);
 	RUN_TEST(test_tcp_sack_blocks_one_ack);
 	RUN_TEST(test_tcp_rack_timer_in_recovery);
+	RUN_TEST(test_tcp_bbr_rack_timer_in_recovery);
 	RUN_TEST(test_tcp_write_after_loss);
 	RUN_TEST(test_tcp_rto_keeps_sack);
 	RUN_TEST(test_tcp_rto_no_reo_wnd);
@@ -5040,12 +5227,16 @@ static void run_suite(const char *peer)
 	RUN_TEST(test_tcp_rate_zero_interval);
 	RUN_TEST(test_tcp_pacing);
 	RUN_TEST(test_tcp_handshake_data_paced);
+	RUN_TEST(test_tcp_bbr_handshake_data_paced);
 	RUN_TEST(test_tcp_pacing_gap_bounded);
 	RUN_TEST(test_tcp_pacing_carries_fraction);
 	RUN_TEST(test_tcp_pace_timer_armed_once);
 	RUN_TEST(test_tcp_ack_not_paced);
 	RUN_TEST(test_tcp_ack_past_nagle);
 	RUN_TEST(test_tcp_nagle_full_segment_with_options);
+	RUN_TEST(test_tcp_bbr);
+	RUN_TEST(test_tcp_bbr_window_back);
+	RUN_TEST(test_tcp_bbr_keeps_bw_app_limited);
 	RUN_TEST(test_tcp_active_open);
 	RUN_TEST(test_tcp_syn_sent_refuses_data);
 	RUN_TEST(test_tcp_syn_sent_rst);

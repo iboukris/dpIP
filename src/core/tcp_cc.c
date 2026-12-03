@@ -14,10 +14,10 @@
 #include "dpip/tcp_cc.h"
 #include "dpip/priv/tcp_priv.h"
 
-extern const struct tcp_cc_ops tcp_cc_reno, tcp_cc_cubic;
+extern const struct tcp_cc_ops tcp_cc_reno, tcp_cc_cubic, tcp_cc_bbr;
 
 static __thread const struct tcp_cc_ops *tcp_cc_algs[TCP_CC_MAX] = {
-	&tcp_cc_cubic, &tcp_cc_reno,
+	&tcp_cc_cubic, &tcp_cc_reno, &tcp_cc_bbr,
 };
 static __thread const struct tcp_cc_ops *tcp_cc_dflt = &tcp_cc_cubic;
 

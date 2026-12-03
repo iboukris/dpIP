@@ -25,6 +25,7 @@ DPIP_CORE_SRCS = \
 	src/core/tcp_rack.c \
 	src/core/tcp_cc.c \
 	src/core/tcp_cubic.c \
+	src/core/tcp_bbr.c \
 	src/core/tcp_rate.c \
 	src/core/udp.c \
 	src/core/raw.c \
