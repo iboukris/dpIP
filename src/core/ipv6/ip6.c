@@ -439,6 +439,13 @@ static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 
 	IP6_STATS_INC(ip6.recv);
 
+	/* a netif that is down receives nothing (as ip4_input) */
+	if (!netif_is_up(inp)) {
+		rte_pktmbuf_free(p);
+		IP6_STATS_INC(ip6.drop);
+		return ERR_OK;
+	}
+
 	/* header length exceeds first mbuf length, or ip length exceeds total mbuf length?
 	   Before any field is read: the header may not all be there. */
 	ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);

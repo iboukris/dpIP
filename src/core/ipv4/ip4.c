@@ -218,6 +218,14 @@ static err_t ip4_input_deliver(struct rte_mbuf *p, struct netif *inp)
 
 	IP_STATS_INC(ip.recv);
 
+	/* a netif that is down receives nothing: not, by the weak host
+	   model, for another netif's address either */
+	if (!netif_is_up(inp)) {
+		rte_pktmbuf_free(p);
+		IP_STATS_INC(ip.drop);
+		return ERR_OK;
+	}
+
 	/* identify the IP header */
 	iphdr = rte_pktmbuf_mtod(p, struct ip_hdr *);
 	if (IPH_V(iphdr) != 4) {

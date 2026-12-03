@@ -331,14 +331,9 @@ void nd6_input(struct rte_mbuf *p, struct ip_data *ip_data_p, struct netif *inp)
 
 	ND6_STATS_INC(nd6.recv);
 
+	/* a netif taken down gets no input (ip6_input): it claims no address
+	   and learns no neighbor or router, as with ARP */
 	msg_type = *(rte_pktmbuf_mtod(p, u8_t *));
-	/* Taken down, the netif claims no address and learns no neighbor or
-	   router (as ARP).  A Packet Too Big is about a path, whichever
-	   netif it came in on. */
-	if (msg_type != ICMP6_TYPE_PTB && !netif_is_up(inp)) {
-		rte_pktmbuf_free(p);
-		return;
-	}
 	switch (msg_type) {
 	case ICMP6_TYPE_NA:	/* Neighbor Advertisement. */
 		{

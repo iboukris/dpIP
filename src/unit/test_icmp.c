@@ -572,6 +572,40 @@ static void test_icmp6_neighbor_solicitation(void)
 
 static struct nd6_neighbor_cache_entry *neighbor(const ip_addr_t *addr);
 
+/* A netif that is down receives nothing.  By the weak host model it
+   took what came for another netif's address, and an echo request was
+   answered through it. */
+static void test_ip_input_netif_down(void)
+{
+	static struct test_netif tn2;
+	unsigned before = harness_mbufs_in_use();
+	u32_t tx;
+
+	test_netif_add(&tn2, "192.168.8.1", "255.255.255.0");
+	test_netif_add_ip6(&tn2, "fc00:8::1");
+	netif_set_default(&tn.netif);
+	test_netif_drop_tx(&tn2);
+
+	netif_set_down(&tn.netif);
+	tx = tn.tx_calls + tn2.tx_calls;
+	test_ip_input(&tn, echo_request(&peer4, &tn2.ip, 8));
+	test_ip_input(&tn, echo_request(&peer6, &tn2.ip6, 8));
+	tx = tn.tx_calls + tn2.tx_calls - tx;
+	netif_set_up(&tn.netif);
+	test_netif_drop_tx(&tn);
+	TEST_ASSERT_EQ(tx, 0, "down: no echo reply for the other netif's addresses");
+
+	tx = tn.tx_calls + tn2.tx_calls;
+	test_ip_input(&tn, echo_request(&peer4, &tn2.ip, 8));
+	test_ip_input(&tn, echo_request(&peer6, &tn2.ip6, 8));
+	TEST_ASSERT_EQ(tn.tx_calls + tn2.tx_calls - tx, 2, "up again: both answered");
+	test_netif_drop_tx(&tn);
+	test_netif_drop_tx(&tn2);
+	nd6_cleanup_netif(&tn.netif);
+	test_netif_remove(&tn2);
+	TEST_ASSERT_EQ(harness_mbufs_in_use(), before, "no mbuf leaked");
+}
+
 /* As ARP: a netif taken down neither answers for its addresses nor learns
    neighbors, and nobody's link-layer address is a group address or zero
    (believed, every frame for that neighbor would go to all). */
@@ -1980,6 +2014,7 @@ void test_icmp(void)
 	RUN_TEST(test_icmp6_static_address_preferred);
 	RUN_TEST(test_icmp6_neighbor_solicitation);
 	RUN_TEST(test_icmp6_nd_down_and_group_lladdr);
+	RUN_TEST(test_ip_input_netif_down);
 	RUN_TEST(test_icmp6_dad_simultaneous);
 	RUN_TEST(test_icmp_no_error_for_link_broadcast);
 	RUN_TEST(test_icmp6_no_error_for_multicast_destination);
