@@ -45,7 +45,6 @@
 
 #include "dpip/ip6_addr.h"
 #include "dpip/prot/ip6.h"
-#include "dpip/def.h"
 #include "dpip/pbuf.h"
 #include "dpip/netif.h"
 #include "dpip/err.h"
@@ -58,29 +57,16 @@ struct netif *ip6_route(const ip6_addr_t * src, const ip6_addr_t * dest);
 const ip_addr_t *ip6_select_source_address(struct netif *netif,
 					   const ip6_addr_t * dest);
 err_t ip6_input(struct rte_mbuf *p, struct netif *inp);
-err_t ip6_output(struct rte_mbuf *p, const ip6_addr_t * src,
-		 const ip6_addr_t * dest, u8_t hl, u8_t tc, u8_t nexth);
 err_t ip6_output_if(struct rte_mbuf *p, const ip6_addr_t * src,
 		    const ip6_addr_t * dest, u8_t hl, u8_t tc, u8_t nexth,
 		    struct netif *netif);
 err_t ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t * src,
 			const ip6_addr_t * dest, u8_t hl, u8_t tc, u8_t nexth,
 			struct netif *netif);
-#if DPIP_NETIF_USE_HINTS
-err_t ip6_output_hinted(struct rte_mbuf *p, const ip6_addr_t * src,
-			const ip6_addr_t * dest, u8_t hl, u8_t tc, u8_t nexth,
-			struct netif_hint *netif_hint);
-#endif				/* DPIP_NETIF_USE_HINTS */
-err_t ip6_options_add_hbh_ra(struct rte_mbuf *p, u8_t nexth, u8_t value);
 
 #define ip6_netif_get_local_ip(netif, dest) (((netif) != NULL) ? \
   ip6_select_source_address(netif, dest) : NULL)
 
-#if IP6_DEBUG
-void ip6_debug_print(struct rte_mbuf *p);
-#else
-#define ip6_debug_print(p)
-#endif				/* IP6_DEBUG */
 
 #ifdef __cplusplus
 }

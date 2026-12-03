@@ -37,11 +37,9 @@
  */
 
 #include "dpip/err.h"
-#include "dpip/def.h"
 #include "dpip/sys.h"
 #include "rte_common.h"
 
-#ifdef DPIP_DEBUG
 
 static const char *err_strerr[] = {
 	"Ok.",			/* ERR_OK          0  */
@@ -77,4 +75,3 @@ const char *dpip_strerr(err_t err)
 	return err_strerr[-err];
 }
 
-#endif /* DPIP_DEBUG */

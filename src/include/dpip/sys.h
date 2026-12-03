@@ -1,36 +1,5 @@
-/**
- * @file
- * OS abstraction layer
- */
-
-/*
+/* SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2001-2004 Swedish Institute of Computer Science.
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without modification,
- * are permitted provided that the following conditions are met:
- *
- * 1. Redistributions of source code must retain the above copyright notice,
- *    this list of conditions and the following disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright notice,
- *    this list of conditions and the following disclaimer in the documentation
- *    and/or other materials provided with the distribution.
- * 3. The name of the author may not be used to endorse or promote products
- *    derived from this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
- * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
- * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
- * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
- * OF SUCH DAMAGE.
- *
- * This file is part of the dpIP TCP/IP stack.
- *
  * Author: Adam Dunkels <adam@sics.se>
  */
 
@@ -43,23 +12,21 @@
 extern "C" {
 #endif
 
-/**
- * @ingroup sys_misc
- * sys_init() must be called before anything else.
- * Initialize the sys_arch layer.
- */
+/* Calibrate sys_now(); called by dpip_init(). */
 void sys_init(void);
 
-/**
- * @ingroup sys_time
- * Returns the current time in milliseconds,
- * Don't care for wraparound, this is only used for time diffs.
- * Not implementing this function means you cannot use some modules (e.g. TCP
- * timestamps, internal timeouts).
- */
+/* Milliseconds on the lcore's timer clock.  Wraps at 32 bits: compare
+   values only by difference. */
 u32_t sys_now(void);
+
+/* Microseconds on the same clock, 64 bits (never wraps in practice): for
+   RTT samples and per-segment transmit times. */
+uint64_t sys_now_us(void);
+
+/* Cryptographically random, from a per-lcore getrandom(2) buffer. */
+u32_t dpip_rand(void);
 
 #ifdef __cplusplus
 }
 #endif
-#endif				/* DPIP_HDR_SYS_H */
+#endif /* DPIP_HDR_SYS_H */

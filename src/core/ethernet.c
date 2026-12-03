@@ -40,49 +40,29 @@
 
 #include "dpip/opt.h"
 
-#if DPIP_ARP || DPIP_ETHERNET
-
 #include "dpip/ethernet.h"
-#include "dpip/def.h"
 #include "dpip/stats.h"
 #include "dpip/etharp.h"
 #include "dpip/ip.h"
-#include "dpip/snmp.h"
 
 #include <string.h>
 
-#ifdef DPIP_HOOK_FILENAME
-#include DPIP_HOOK_FILENAME
-#endif
 
 const struct eth_addr ethbroadcast = { {0xff, 0xff, 0xff, 0xff, 0xff, 0xff} };
 const struct eth_addr ethzero = { {0, 0, 0, 0, 0, 0} };
 
-/**
- * @ingroup dpip_nosys
- * Process received ethernet frames. Using this function instead of directly
- * calling ip_input and passing ARP frames through etharp in ethernetif_input,
- * the ARP cache is protected from concurrent access.<br>
- * Don't call directly, pass to netif_add() and call netif->input().
- *
- * @param p the received packet, p->payload pointing to the ethernet header
- * @param netif the network interface on which the packet was received
- *
- * @see DPIP_HOOK_UNKNOWN_ETH_PROTOCOL
- * @see ETHARP_SUPPORT_VLAN
- * @see DPIP_HOOK_VLAN_CHECK
- */
+__thread u8_t ethernet_rx_broadcast;
+
 err_t ethernet_input(struct rte_mbuf *p, struct netif *netif)
 {
 	struct eth_hdr *ethhdr;
 	u16_t type;
-	u16_t next_hdr_offset = SIZEOF_ETH_HDR;
 
-	if (rte_pktmbuf_data_len(p) <= next_hdr_offset) {
+	LINK_STATS_INC(link.recv);
+	if (rte_pktmbuf_data_len(p) <= SIZEOF_ETH_HDR) {
 		/* a packet with only an ethernet header (or less) is not valid for us */
 		ETHARP_STATS_INC(etharp.proterr);
 		ETHARP_STATS_INC(etharp.drop);
-		MIB2_STATS_NETIF_INC(netif, ifinerrors);
 		goto free_and_return;
 	}
 
@@ -92,141 +72,63 @@ err_t ethernet_input(struct rte_mbuf *p, struct netif *netif)
 		    ("ethernet_input: dest:%" X8_F ":%" X8_F ":%" X8_F ":%" X8_F
 		     ":%" X8_F ":%" X8_F ", src:%" X8_F ":%" X8_F ":%" X8_F ":%"
 		     X8_F ":%" X8_F ":%" X8_F ", type:%" X16_F "\n",
-		     (unsigned char)ethhdr->dest.addr[0],
-		     (unsigned char)ethhdr->dest.addr[1],
-		     (unsigned char)ethhdr->dest.addr[2],
-		     (unsigned char)ethhdr->dest.addr[3],
-		     (unsigned char)ethhdr->dest.addr[4],
-		     (unsigned char)ethhdr->dest.addr[5],
-		     (unsigned char)ethhdr->src.addr[0],
-		     (unsigned char)ethhdr->src.addr[1],
-		     (unsigned char)ethhdr->src.addr[2],
-		     (unsigned char)ethhdr->src.addr[3],
-		     (unsigned char)ethhdr->src.addr[4],
-		     (unsigned char)ethhdr->src.addr[5],
-		     dpip_htons(ethhdr->type)));
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[0],
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[1],
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[2],
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[3],
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[4],
+		     (unsigned char)ethhdr->dst_addr.addr_bytes[5],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[0],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[1],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[2],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[3],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[4],
+		     (unsigned char)ethhdr->src_addr.addr_bytes[5],
+		     rte_cpu_to_be_16(ethhdr->ether_type)));
 
-	type = ethhdr->type;
-#if ETHARP_SUPPORT_VLAN
-	if (type == PP_HTONS(ETHTYPE_VLAN)) {
-		struct eth_vlan_hdr *vlan =
-		    (struct eth_vlan_hdr *)(((char *)ethhdr) + SIZEOF_ETH_HDR);
-		next_hdr_offset = SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR;
-		if (rte_pktmbuf_data_len(p) <= next_hdr_offset) {
-			/* a packet with only an ethernet/vlan header (or less) is not valid for us */
-			ETHARP_STATS_INC(etharp.proterr);
-			ETHARP_STATS_INC(etharp.drop);
-			MIB2_STATS_NETIF_INC(netif, ifinerrors);
-			goto free_and_return;
-		}
-		type = vlan->tpid;
-	}
-#endif /* ETHARP_SUPPORT_VLAN */
+	type = ethhdr->ether_type;
+	ethernet_rx_broadcast = rte_is_multicast_ether_addr(&ethhdr->dst_addr);
 
-	if (p->port == NETIF_NO_INDEX) {
-		p->port = netif_get_index(netif);
-	}
-
-	if (0 && p->port != netif_get_index(netif)) {
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
-			    DPIP_DBG_LEVEL_SERIOUS,
-			    ("ethernet_input: wrong p->port vs netif index.\n"));
+	/* another host's frame (the port may be promiscuous): neither ours
+	   to take nor to forward */
+	if (!ethernet_rx_broadcast &&
+	    memcmp(&ethhdr->dst_addr, netif->hwaddr, ETH_HWADDR_LEN) != 0) {
+		LINK_STATS_INC(link.drop);
 		goto free_and_return;
 	}
-
-#if 0
-	if (ethhdr->dest.addr[0] & 1) {
-		/* this might be a multicast or broadcast packet */
-		if (ethhdr->dest.addr[0] == LL_IP4_MULTICAST_ADDR_0) {
-			if ((ethhdr->dest.addr[1] == LL_IP4_MULTICAST_ADDR_1) &&
-			    (ethhdr->dest.addr[2] == LL_IP4_MULTICAST_ADDR_2)) {
-				/* mark the pbuf as link-layer multicast */
-				p->flags |= PBUF_FLAG_LLMCAST;
-			}
-		} else if ((ethhdr->dest.addr[0] == LL_IP6_MULTICAST_ADDR_0) &&
-			   (ethhdr->dest.addr[1] == LL_IP6_MULTICAST_ADDR_1)) {
-			/* mark the pbuf as link-layer multicast */
-			p->flags |= PBUF_FLAG_LLMCAST;
-		} else if (eth_addr_cmp(&ethhdr->dest, &ethbroadcast)) {
-			/* mark the pbuf as link-layer broadcast */
-			p->flags |= PBUF_FLAG_LLBCAST;
-		}
-	}
-#endif
+	p->port = netif_get_index(netif);
+	rte_pktmbuf_adj(p, SIZEOF_ETH_HDR);	/* cannot fail: data_len checked above */
 
 	switch (type) {
-#if DPIP_ARP
-		/* IP packet? */
-	case PP_HTONS(ETHTYPE_IP):
-		if (!(netif->flags & NETIF_FLAG_ETHARP)) {
+	case RTE_BE16(ETHTYPE_IP):
+		if (!(netif->flags & NETIF_FLAG_ETHARP))
 			goto free_and_return;
-		}
-		/* skip Ethernet header (min. size checked above) */
-		if (rte_pktmbuf_adj(p, next_hdr_offset) == NULL) {
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
-				    DPIP_DBG_LEVEL_WARNING,
-				    ("ethernet_input: IPv4 packet dropped, too short (%"
-				     U16_F "/%" U16_F ")\n",
-				     rte_pktmbuf_pkt_len(p), next_hdr_offset));
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("Can't move over header in packet\n"));
-			goto free_and_return;
-		} else {
-			/* pass to IP layer */
-			ip4_input(p, netif);
-		}
+		ip4_input(p, netif);
 		break;
 
-	case PP_HTONS(ETHTYPE_ARP):
-		if (!(netif->flags & NETIF_FLAG_ETHARP)) {
+	case RTE_BE16(ETHTYPE_ARP):
+		if (!(netif->flags & NETIF_FLAG_ETHARP))
 			goto free_and_return;
-		}
-		/* skip Ethernet header (min. size checked above) */
-		if (rte_pktmbuf_adj(p, next_hdr_offset) == NULL) {
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
-				    DPIP_DBG_LEVEL_WARNING,
-				    ("ethernet_input: ARP response packet dropped, too short (%"
-				     U16_F "/%" U16_F ")\n",
-				     rte_pktmbuf_pkt_len(p), next_hdr_offset));
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("Can't move over header in packet\n"));
-			ETHARP_STATS_INC(etharp.lenerr);
-			ETHARP_STATS_INC(etharp.drop);
-			goto free_and_return;
-		} else {
-			/* pass p to ARP module */
-			etharp_input(p, netif);
-		}
+		etharp_input(p, netif);
 		break;
-#endif /* DPIP_ARP */
 
-	case PP_HTONS(ETHTYPE_IPV6):	/* IPv6 */
-		/* skip Ethernet header */
-		if (rte_pktmbuf_adj(p, next_hdr_offset) == NULL) {
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
-				    DPIP_DBG_LEVEL_WARNING,
-				    ("ethernet_input: IPv6 packet dropped, too short (%"
-				     U16_F "/%" U16_F ")\n",
-				     rte_pktmbuf_pkt_len(p), next_hdr_offset));
-			goto free_and_return;
-		} else {
-			/* pass to IPv6 layer */
-			ip6_input(p, netif);
-		}
+	case RTE_BE16(ETHTYPE_IPV6):
+		ip6_input(p, netif);
 		break;
 
 	default:
 		ETHARP_STATS_INC(etharp.proterr);
 		ETHARP_STATS_INC(etharp.drop);
-		MIB2_STATS_NETIF_INC(netif, ifinunknownprotos);
 		goto free_and_return;
 	}
 
 	/* This means the pbuf is freed or consumed,
 	   so the caller doesn't have to free it again */
+	ethernet_rx_broadcast = 0;
 	return ERR_OK;
 
  free_and_return:
+	ethernet_rx_broadcast = 0;
 	rte_pktmbuf_free(p);
 	return ERR_OK;
 }
@@ -237,7 +139,7 @@ err_t ethernet_input(struct rte_mbuf *p, struct netif *netif)
  * The ethernet header is filled in before sending.
  *
  * @param netif the dpIP network interface on which to send the packet
- * @param p the packet to send. pbuf layer must be @ref PBUF_LINK.
+ * @param p the packet to send
  * @param src the source MAC address to be copied into the ethernet header
  * @param dst the destination MAC address to be copied into the ethernet header
  * @param eth_type ethernet type (@ref dpip_ieee_eth_type)
@@ -249,50 +151,23 @@ ethernet_output(struct netif *netif, struct rte_mbuf *p,
 		u16_t eth_type)
 {
 	struct eth_hdr *ethhdr;
-	u16_t eth_type_be = dpip_htons(eth_type);
+	u16_t eth_type_be = rte_cpu_to_be_16(eth_type);
 
-#if DPIP_VLAN_PCP
-	s32_t vlan_prio_vid;
-	vlan_prio_vid = -1;
-	if (netif->hints && (netif->hints->tci >= 0)) {
-		vlan_prio_vid = (u16_t) netif->hints->tci;
-	}
-	if (vlan_prio_vid >= 0) {
-		struct eth_vlan_hdr *vlanhdr;
-
-		DPIP_ASSERT("prio_vid must be <= 0xFFFF",
-			    vlan_prio_vid <= 0xFFFF);
-
-		if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR) ==
-		    NULL) {
-			goto pbuf_header_failed;
-		}
-		vlanhdr =
-		    rte_pktmbuf_mtod_offset(p, struct eth_vlan_hdr *,
-					    SIZEOF_ETH_HDR);
-		vlanhdr->tpid = eth_type_be;
-		vlanhdr->prio_vid = dpip_htons((u16_t) vlan_prio_vid);
-
-		eth_type_be = PP_HTONS(ETHTYPE_VLAN);
-	} else
-#endif /* DPIP_VLAN_PCP */
-	{
-		if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR) == NULL) {
-			goto pbuf_header_failed;
-		}
-	}
+	if (rte_pktmbuf_prepend(p, SIZEOF_ETH_HDR) == NULL)
+		goto pbuf_header_failed;
 
 	ethhdr = rte_pktmbuf_mtod(p, struct eth_hdr *);
-	ethhdr->type = eth_type_be;
-	SMEMCPY(&ethhdr->dest, dst, ETH_HWADDR_LEN);
-	SMEMCPY(&ethhdr->src, src, ETH_HWADDR_LEN);
+	ethhdr->ether_type = eth_type_be;
+	memcpy(&ethhdr->dst_addr, dst, ETH_HWADDR_LEN);
+	memcpy(&ethhdr->src_addr, src, ETH_HWADDR_LEN);
 
 	DPIP_ASSERT("netif->hwaddr_len must be 6 for ethernet_output!",
 		    (netif->hwaddr_len == ETH_HWADDR_LEN));
 	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 		    ("ethernet_output: sending packet %p\n", (void *)p));
 
-	/* send the packet */
+	p->l2_len = SIZEOF_ETH_HDR;	/* for offloads */
+	LINK_STATS_INC(link.xmit);
 	return netif->linkoutput(netif, p);
 
  pbuf_header_failed:
@@ -301,5 +176,3 @@ ethernet_output(struct netif *netif, struct rte_mbuf *p,
 	LINK_STATS_INC(link.lenerr);
 	return ERR_BUF;
 }
-
-#endif /* DPIP_ARP || DPIP_ETHERNET */

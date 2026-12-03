@@ -45,28 +45,20 @@
 
 #include "dpip/opt.h"
 
-#if DPIP_ARP			/* don't build if not configured for use in opts.h */
-
 #include "dpip/etharp.h"
+#include "dpip/memp.h"
 #include "dpip/stats.h"
-#include "dpip/snmp.h"
-#include "dpip/prot/iana.h"
 #include "dpip/ethernet.h"
 
 #include <string.h>
 
-/** Re-request a used ARP entry 1 minute before it would expire to prevent
- *  breaking a steadily used connection because the ARP entry timed out. */
+/* Re-request a used ARP entry 30 s (15 s by broadcast) before it would
+   expire, so that a steadily used connection never sees it time out. */
 #define ARP_AGE_REREQUEST_USED_UNICAST   (ARP_MAXAGE - 30)
 #define ARP_AGE_REREQUEST_USED_BROADCAST (ARP_MAXAGE - 15)
 
-/** the time an ARP entry stays pending after first request,
- *  for ARP_TMR_INTERVAL = 1000, this is
- *  10 seconds.
- *
- *  @internal Keep this number at least 2, otherwise it might
- *  run out instantly if the timeout occurs directly after a request.
- */
+/* ARP_TMR_INTERVAL ticks (seconds) an entry stays pending after the first
+   request; at least 2, or it could expire right after being requested. */
 #define ARP_MAXPENDING 5
 
 /** ARP states */
@@ -76,19 +68,11 @@ enum etharp_state {
 	ETHARP_STATE_STABLE,
 	ETHARP_STATE_STABLE_REREQUESTING_1,
 	ETHARP_STATE_STABLE_REREQUESTING_2
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-	    , ETHARP_STATE_STATIC
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
 };
 
 struct etharp_entry {
-#if ARP_QUEUEING
   /** Pointer to queue of pending outgoing packets on this ARP entry. */
 	struct etharp_q_entry *q;
-#else				/* ARP_QUEUEING */
-  /** Pointer to a single pending outgoing packet on this ARP entry. */
-	struct rte_mbuf *q;
-#endif				/* ARP_QUEUEING */
 	ip4_addr_t ipaddr;
 	struct netif *netif;
 	struct eth_addr ethaddr;
@@ -96,42 +80,21 @@ struct etharp_entry {
 	u8_t state;
 };
 
-static struct etharp_entry arp_table[ARP_TABLE_SIZE];
-
-#if !DPIP_NETIF_HWADDRHINT
-static netif_addr_idx_t etharp_cached_entry;
-#endif /* !DPIP_NETIF_HWADDRHINT */
+static __thread struct etharp_entry arp_table[ARP_TABLE_SIZE];
 
 /** Try hard to create a new entry - we want the IP address to appear in
     the cache (even if this means removing an active entry or so). */
 #define ETHARP_FLAG_TRY_HARD     1
 #define ETHARP_FLAG_FIND_ONLY    2
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-#define ETHARP_FLAG_STATIC_ENTRY 4
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
 
-#if DPIP_NETIF_HWADDRHINT
 #define ETHARP_SET_ADDRHINT(netif, addrhint)  do { if (((netif) != NULL) && ((netif)->hints != NULL)) { \
                                               (netif)->hints->addr_hint = (addrhint); }} while(0)
-#else /* DPIP_NETIF_HWADDRHINT */
-#define ETHARP_SET_ADDRHINT(netif, addrhint)  (etharp_cached_entry = (addrhint))
-#endif /* DPIP_NETIF_HWADDRHINT */
 
 /* Check for maximum ARP_TABLE_SIZE */
 #if (ARP_TABLE_SIZE > NETIF_ADDR_IDX_MAX)
-#error "ARP_TABLE_SIZE must fit in an s16_t, you have to reduce it in your opts.h"
+#error "ARP_TABLE_SIZE must not exceed NETIF_ADDR_IDX_MAX"
 #endif
 
-static err_t etharp_request_dst(struct netif *netif, const ip4_addr_t * ipaddr,
-				const struct eth_addr *hw_dst_addr);
-static err_t etharp_raw(struct netif *netif, const struct eth_addr *ethsrc_addr,
-			const struct eth_addr *ethdst_addr,
-			const struct eth_addr *hwsrc_addr,
-			const ip4_addr_t * ipsrc_addr,
-			const struct eth_addr *hwdst_addr,
-			const ip4_addr_t * ipdst_addr, const u16_t opcode);
-
-#if ARP_QUEUEING
 /**
  * Free a complete queue of etharp entries
  *
@@ -149,19 +112,11 @@ static void free_etharp_q(struct etharp_q_entry *q)
 		memp_free(MEMP_ARP_QUEUE, r);
 	}
 }
-#else /* ARP_QUEUEING */
-
-/** Compatibility define: free the queued mbuf */
-#define free_etharp_q(q) rte_pktmbuf_free(q)
-
-#endif /* ARP_QUEUEING */
 
 /** Clean up ARP table entries */
 static void etharp_free_entry(int i)
 {
-	/* remove from SNMP ARP index tree */
-	mib2_remove_arp_entry(arp_table[i].netif, &arp_table[i].ipaddr);
-	/* and empty packet queue */
+	/* empty packet queue */
 	if (arp_table[i].q != NULL) {
 		/* remove all queued packets */
 		DPIP_DEBUGF(ETHARP_DEBUG,
@@ -173,13 +128,11 @@ static void etharp_free_entry(int i)
 	}
 	/* recycle entry for re-use */
 	arp_table[i].state = ETHARP_STATE_EMPTY;
-#ifdef DPIP_DEBUG
 	/* for debugging, clean out the complete entry */
 	arp_table[i].ctime = 0;
 	arp_table[i].netif = NULL;
 	ip4_addr_set_zero(&arp_table[i].ipaddr);
 	arp_table[i].ethaddr = ethzero;
-#endif /* DPIP_DEBUG */
 }
 
 /**
@@ -196,11 +149,7 @@ void etharp_tmr(void)
 	/* remove expired entries from the ARP table */
 	for (i = 0; i < ARP_TABLE_SIZE; ++i) {
 		u8_t state = arp_table[i].state;
-		if (state != ETHARP_STATE_EMPTY
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-		    && (state != ETHARP_STATE_STATIC)
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
-		    ) {
+		if (state != ETHARP_STATE_EMPTY) {
 			arp_table[i].ctime++;
 			if ((arp_table[i].ctime >= ARP_MAXAGE) ||
 			    ((arp_table[i].state == ETHARP_STATE_PENDING) &&
@@ -235,20 +184,18 @@ void etharp_tmr(void)
 /**
  * Search the ARP table for a matching or new entry.
  *
- * If an IP address is given, return a pending or stable ARP entry that matches
- * the address. If no match is found, create a new entry with this address set,
- * but in state ETHARP_EMPTY. The caller must check and possibly change the
+ * Return a pending or stable ARP entry that matches the address on netif.
+ * If no match is found, create a new entry with this address set, but in
+ * state ETHARP_EMPTY. The caller must check and possibly change the
  * state of the returned entry.
  *
- * If ipaddr is NULL, return a initialized new entry in state ETHARP_EMPTY.
- *
- * In all cases, attempt to create new entries from an empty entry. If no
+ * Attempt to create new entries from an empty entry. If no
  * empty entries are available and ETHARP_FLAG_TRY_HARD flag is set, recycle
  * old entries. Heuristic choose the least important entry for recycling.
  *
  * @param ipaddr IP address to find in ARP cache, or to add if not found.
- * @param flags See @ref etharp_state
- * @param netif netif related to this address (used for NETIF_HWADDRHINT)
+ * @param flags ETHARP_FLAG_*
+ * @param netif netif related to this address
  *
  * @return The ARP entry index that matched or is created, ERR_MEM if no
  * entry is found or could be recycled.
@@ -264,8 +211,6 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 	/* its age */
 	u16_t age_queue = 0, age_pending = 0, age_stable = 0;
 
-	DPIP_UNUSED_ARG(netif);
-
   /**
    * a) do a search through the cache, remember candidates
    * b) select candidate entry
@@ -274,7 +219,7 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 
 	/* a) in a single search sweep, do all of this
 	 * 1) remember the first empty entry (if any)
-	 * 2) remember the oldest stable entry (if any)
+	 * 2) remember the oldest stable entry, never the gateway's (if any)
 	 * 3) remember the oldest pending entry without queued packets (if any)
 	 * 4) remember the oldest pending entry with queued packets (if any)
 	 * 5) search for a matching IP entry, either pending or stable
@@ -295,13 +240,9 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 			    ("state == ETHARP_STATE_PENDING || state >= ETHARP_STATE_STABLE",
 			     state == ETHARP_STATE_PENDING
 			     || state >= ETHARP_STATE_STABLE);
-			/* if given, does IP address match IP address in ARP entry? */
-			if (ipaddr && ip4_addr_eq(ipaddr, &arp_table[i].ipaddr)
-#if ETHARP_TABLE_MATCH_NETIF
-			    && ((netif == NULL)
-				|| (netif == arp_table[i].netif))
-#endif /* ETHARP_TABLE_MATCH_NETIF */
-			    ) {
+			/* does IP address match IP address in ARP entry? */
+			if (ip4_addr_eq(ipaddr, &arp_table[i].ipaddr)
+			    && (netif == arp_table[i].netif)) {
 				DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 					    ("etharp_find_entry: found matching entry %d\n",
 					     (int)i));
@@ -325,18 +266,12 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 						    arp_table[i].ctime;
 					}
 				}
-				/* stable entry? */
-			} else if (state >= ETHARP_STATE_STABLE) {
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-				/* don't record old_stable for static entries since they never expire */
-				if (state < ETHARP_STATE_STATIC)
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
-				{
-					/* remember entry with oldest stable entry in oldest, its age in maxtime */
-					if (arp_table[i].ctime >= age_stable) {
-						old_stable = i;
-						age_stable = arp_table[i].ctime;
-					}
+				/* stable entry; the gateway's is never recycled, like an ND6 router */
+			} else if (!ip4_addr_eq(&arp_table[i].ipaddr,
+						netif_ip4_gw(arp_table[i].netif))) {
+				if (arp_table[i].ctime >= age_stable) {
+					old_stable = i;
+					age_stable = arp_table[i].ctime;
 				}
 			}
 		}
@@ -355,7 +290,7 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 
 	/* b) choose the least destructive entry to recycle:
 	 * 1) empty entry
-	 * 2) oldest stable entry
+	 * 2) oldest stable entry, never the gateway's
 	 * 3) oldest pending entry without queued packets
 	 * 4) oldest pending entry with queued packets
 	 *
@@ -409,16 +344,10 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
 	DPIP_ASSERT("arp_table[i].state == ETHARP_STATE_EMPTY",
 		    arp_table[i].state == ETHARP_STATE_EMPTY);
 
-	/* IP address given? */
-	if (ipaddr != NULL) {
-		/* set IP address */
-		ip4_addr_copy(arp_table[i].ipaddr, *ipaddr);
-	}
+	ip4_addr_copy(arp_table[i].ipaddr, *ipaddr);
 	arp_table[i].ctime = 0;
-#if ETHARP_TABLE_MATCH_NETIF
 	arp_table[i].netif = netif;
-#endif /* ETHARP_TABLE_MATCH_NETIF */
-	return (s16_t) i;
+return (s16_t) i;
 }
 
 /**
@@ -427,19 +356,12 @@ etharp_find_entry(const ip4_addr_t *ipaddr, u8_t flags, struct netif *netif)
  * If a pending entry is resolved, any queued packets will be sent
  * at this point.
  *
- * @param netif netif related to this entry (used for NETIF_ADDRHINT)
+ * @param netif netif related to this entry
  * @param ipaddr IP address of the inserted ARP entry.
  * @param ethaddr Ethernet address of the inserted ARP entry.
- * @param flags See @ref etharp_state
- *
- * @return
- * - ERR_OK Successfully updated ARP cache.
- * - ERR_MEM If we could not add a new ARP entry when ETHARP_FLAG_TRY_HARD was set.
- * - ERR_ARG Non-unicast address given, those will not appear in ARP cache.
- *
- * @see pbuf_free()
+ * @param flags ETHARP_FLAG_*
  */
-static err_t
+static void
 etharp_update_arp_entry(struct netif *netif, const ip4_addr_t *ipaddr,
 			struct eth_addr *ethaddr, u8_t flags)
 {
@@ -451,53 +373,39 @@ etharp_update_arp_entry(struct netif *netif, const ip4_addr_t *ipaddr,
 		     ".%" U16_F " - %02" X16_F ":%02" X16_F ":%02" X16_F ":%02"
 		     X16_F ":%02" X16_F ":%02" X16_F "\n", ip4_addr1_16(ipaddr),
 		     ip4_addr2_16(ipaddr), ip4_addr3_16(ipaddr),
-		     ip4_addr4_16(ipaddr), (u16_t) ethaddr->addr[0],
-		     (u16_t) ethaddr->addr[1], (u16_t) ethaddr->addr[2],
-		     (u16_t) ethaddr->addr[3], (u16_t) ethaddr->addr[4],
-		     (u16_t) ethaddr->addr[5]));
+		     ip4_addr4_16(ipaddr), (u16_t) ethaddr->addr_bytes[0],
+		     (u16_t) ethaddr->addr_bytes[1], (u16_t) ethaddr->addr_bytes[2],
+		     (u16_t) ethaddr->addr_bytes[3], (u16_t) ethaddr->addr_bytes[4],
+		     (u16_t) ethaddr->addr_bytes[5]));
 	/* non-unicast address? */
 	if (ip4_addr_isany(ipaddr) ||
 	    ip4_addr_isbroadcast(ipaddr, netif) ||
 	    ip4_addr_ismulticast(ipaddr)) {
 		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 			    ("etharp_update_arp_entry: will not add non-unicast IP address to ARP cache\n"));
-		return ERR_ARG;
+		return;
 	}
 	/* find or create ARP entry */
 	i = etharp_find_entry(ipaddr, flags, netif);
 	/* bail out if no entry could be found */
 	if (i < 0) {
-		return (err_t) i;
+		return;
 	}
 
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-	if (flags & ETHARP_FLAG_STATIC_ENTRY) {
-		/* record static type */
-		arp_table[i].state = ETHARP_STATE_STATIC;
-	} else if (arp_table[i].state == ETHARP_STATE_STATIC) {
-		/* found entry is a static type, don't overwrite it */
-		return ERR_VAL;
-	} else
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
-	{
-		/* mark it stable */
-		arp_table[i].state = ETHARP_STATE_STABLE;
-	}
+	/* mark it stable */
+	arp_table[i].state = ETHARP_STATE_STABLE;
 
 	/* record network interface */
 	arp_table[i].netif = netif;
-	/* insert in SNMP ARP index tree */
-	mib2_add_arp_entry(netif, &arp_table[i].ipaddr);
 
 	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 		    ("etharp_update_arp_entry: updating stable entry %" S16_F
 		     "\n", i));
 	/* update address */
-	SMEMCPY(&arp_table[i].ethaddr, ethaddr, ETH_HWADDR_LEN);
+	memcpy(&arp_table[i].ethaddr, ethaddr, ETH_HWADDR_LEN);
 	/* reset time stamp */
 	arp_table[i].ctime = 0;
 	/* this is where we will send out queued packets! */
-#if ARP_QUEUEING
 	while (arp_table[i].q != NULL) {
 		struct rte_mbuf *p;
 		/* remember remainder of queue */
@@ -508,86 +416,13 @@ etharp_update_arp_entry(struct netif *netif, const ip4_addr_t *ipaddr,
 		p = q->p;
 		/* now queue entry can be freed */
 		memp_free(MEMP_ARP_QUEUE, q);
-#else /* ARP_QUEUEING */
-	if (arp_table[i].q != NULL) {
-		struct rte_mbuf *p = arp_table[i].q;
-		arp_table[i].q = NULL;
-#endif /* ARP_QUEUEING */
 		/* send the queued IP packet */
 		ethernet_output(netif, p, (struct eth_addr *)(netif->hwaddr),
 				ethaddr, ETHTYPE_IP);
 		/* free the queued IP packet */
 		rte_pktmbuf_free(p);
 	}
-	return ERR_OK;
 }
-
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-/** Add a new static entry to the ARP table. If an entry exists for the
- * specified IP address, this entry is overwritten.
- * If packets are queued for the specified IP address, they are sent out.
- *
- * @param ipaddr IP address for the new static entry
- * @param ethaddr ethernet address for the new static entry
- * @return See return values of etharp_add_static_entry
- */
-err_t
-etharp_add_static_entry(const ip4_addr_t *ipaddr, struct eth_addr *ethaddr)
-{
-	struct netif *netif;
-	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-		    ("etharp_add_static_entry: %" U16_F ".%" U16_F ".%" U16_F
-		     ".%" U16_F " - %02" X16_F ":%02" X16_F ":%02" X16_F ":%02"
-		     X16_F ":%02" X16_F ":%02" X16_F "\n", ip4_addr1_16(ipaddr),
-		     ip4_addr2_16(ipaddr), ip4_addr3_16(ipaddr),
-		     ip4_addr4_16(ipaddr), (u16_t) ethaddr->addr[0],
-		     (u16_t) ethaddr->addr[1], (u16_t) ethaddr->addr[2],
-		     (u16_t) ethaddr->addr[3], (u16_t) ethaddr->addr[4],
-		     (u16_t) ethaddr->addr[5]));
-
-	netif = ip4_route(ipaddr);
-	if (netif == NULL) {
-		return ERR_RTE;
-	}
-
-	return etharp_update_arp_entry(netif, ipaddr, ethaddr,
-				       ETHARP_FLAG_TRY_HARD |
-				       ETHARP_FLAG_STATIC_ENTRY);
-}
-
-/** Remove a static entry from the ARP table previously added with a call to
- * etharp_add_static_entry.
- *
- * @param ipaddr IP address of the static entry to remove
- * @return ERR_OK: entry removed
- *         ERR_MEM: entry wasn't found
- *         ERR_ARG: entry wasn't a static entry but a dynamic one
- */
-err_t etharp_remove_static_entry(const ip4_addr_t *ipaddr)
-{
-	s16_t i;
-	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-		    ("etharp_remove_static_entry: %" U16_F ".%" U16_F ".%" U16_F
-		     ".%" U16_F "\n", ip4_addr1_16(ipaddr),
-		     ip4_addr2_16(ipaddr), ip4_addr3_16(ipaddr),
-		     ip4_addr4_16(ipaddr)));
-
-	/* find or create ARP entry */
-	i = etharp_find_entry(ipaddr, ETHARP_FLAG_FIND_ONLY, NULL);
-	/* bail out if no entry could be found */
-	if (i < 0) {
-		return (err_t) i;
-	}
-
-	if (arp_table[i].state != ETHARP_STATE_STATIC) {
-		/* entry wasn't a static entry, cannot remove it */
-		return ERR_ARG;
-	}
-	/* entry found, free it */
-	etharp_free_entry(i);
-	return ERR_OK;
-}
-#endif /* ETHARP_SUPPORT_STATIC_ENTRIES */
 
 /**
  * Remove all ARP table entries of the specified netif.
@@ -627,8 +462,6 @@ etharp_find_addr(struct netif *netif, const ip4_addr_t *ipaddr,
 	DPIP_ASSERT("eth_ret != NULL && ip_ret != NULL",
 		    eth_ret != NULL && ip_ret != NULL);
 
-	DPIP_UNUSED_ARG(netif);
-
 	i = etharp_find_entry(ipaddr, ETHARP_FLAG_FIND_ONLY, netif);
 	if ((i >= 0) && (arp_table[i].state >= ETHARP_STATE_STABLE)) {
 		*eth_ret = &arp_table[i].ethaddr;
@@ -639,30 +472,69 @@ etharp_find_addr(struct netif *netif, const ip4_addr_t *ipaddr,
 }
 
 /**
- * Possibility to iterate over stable ARP table entries
+ * Send an ARP packet from netif's own addresses
  *
- * @param i entry number, 0 to ARP_TABLE_SIZE
- * @param ipaddr return value: IP address
- * @param netif return value: points to interface
- * @param eth_ret return value: ETH address
- * @return 1 on valid index, 0 otherwise
+ * @param netif the dpip network interface on which to send the ARP packet
+ * @param ethdst_addr the destination MAC address for the ethernet header
+ * @param hwdst_addr the destination MAC address for the ARP protocol header
+ * @param ipdst_addr the destination IP address for the ARP protocol header
+ * @param opcode the type of the ARP packet
+ * @return ERR_OK if the ARP packet has been sent
+ *         ERR_MEM if the ARP packet couldn't be allocated
+ *         any other err_t on failure
  */
-int
-etharp_get_entry(size_t i, ip4_addr_t **ipaddr, struct netif **netif,
-		 struct eth_addr **eth_ret)
+static err_t
+etharp_raw(struct netif *netif, const struct eth_addr *ethdst_addr,
+	   const struct eth_addr *hwdst_addr, const ip4_addr_t *ipdst_addr,
+	   u16_t opcode)
 {
-	DPIP_ASSERT("ipaddr != NULL", ipaddr != NULL);
-	DPIP_ASSERT("netif != NULL", netif != NULL);
-	DPIP_ASSERT("eth_ret != NULL", eth_ret != NULL);
+	struct rte_mbuf *p;
+	err_t result;
+	struct etharp_hdr *hdr;
 
-	if ((i < ARP_TABLE_SIZE) && (arp_table[i].state >= ETHARP_STATE_STABLE)) {
-		*ipaddr = &arp_table[i].ipaddr;
-		*netif = arp_table[i].netif;
-		*eth_ret = &arp_table[i].ethaddr;
-		return 1;
-	} else {
-		return 0;
+	DPIP_ASSERT("netif != NULL", netif != NULL);
+
+	/* allocate a pbuf for the outgoing ARP request packet */
+	p = pbuf_alloc(sizeof(struct etharp_hdr));
+	/* could allocate a pbuf for an ARP request? */
+	if (p == NULL) {
+		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
+			    DPIP_DBG_LEVEL_SERIOUS,
+			    ("etharp_raw: could not allocate pbuf for ARP request.\n"));
+		ETHARP_STATS_INC(etharp.memerr);
+		return ERR_MEM;
 	}
+	DPIP_ASSERT("check that first pbuf can hold struct etharp_hdr",
+		    (rte_pktmbuf_data_len(p) >= sizeof(struct etharp_hdr)));
+
+	hdr = rte_pktmbuf_mtod(p, struct etharp_hdr *);
+	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
+		    ("etharp_raw: sending raw ARP packet.\n"));
+	hdr->arp_opcode = rte_cpu_to_be_16(opcode);
+
+	DPIP_ASSERT
+	    ("netif->hwaddr_len must be the same as ETH_HWADDR_LEN for etharp!",
+	     (netif->hwaddr_len == ETH_HWADDR_LEN));
+
+	/* Write the ARP MAC-Addresses */
+	memcpy(&hdr->arp_data.arp_sha, netif->hwaddr, ETH_HWADDR_LEN);
+	memcpy(&hdr->arp_data.arp_tha, hwdst_addr, ETH_HWADDR_LEN);
+	hdr->arp_data.arp_sip = netif_ip4_addr(netif)->addr;
+	hdr->arp_data.arp_tip = ipdst_addr->addr;
+
+	hdr->arp_hardware = RTE_BE16(RTE_ARP_HRD_ETHER);
+	hdr->arp_protocol = RTE_BE16(ETHTYPE_IP);
+	/* set hwlen and protolen */
+	hdr->arp_hlen = ETH_HWADDR_LEN;
+	hdr->arp_plen = sizeof(ip4_addr_t);
+
+	/* send ARP query */
+	result = ethernet_output(netif, p, (struct eth_addr *)netif->hwaddr,
+				 ethdst_addr, ETHTYPE_ARP);
+	rte_pktmbuf_free(p);	/* the driver holds its own reference */
+
+	ETHARP_STATS_INC(etharp.xmit);
+	return result;
 }
 
 /**
@@ -674,8 +546,6 @@ etharp_get_entry(size_t i, ip4_addr_t **ipaddr, struct netif **netif,
  *
  * @param p The ARP packet that arrived on netif. Is freed by this function.
  * @param netif The dpIP network interface on which the ARP packet pbuf arrived.
- *
- * @see pbuf_free()
  */
 void etharp_input(struct rte_mbuf *p, struct netif *netif)
 {
@@ -687,19 +557,35 @@ void etharp_input(struct rte_mbuf *p, struct netif *netif)
 	DPIP_ERROR("netif != NULL", (netif != NULL), return;
 	    );
 
+	/* taken down: its address is not claimed (netif_set_down() emptied
+	   the cache, nothing fills it again) */
+	if (rte_pktmbuf_data_len(p) < sizeof(struct etharp_hdr) ||
+	    !netif_is_up(netif)) {
+		rte_pktmbuf_free(p);
+		return;
+	}
+
 	hdr = rte_pktmbuf_mtod(p, struct etharp_hdr *);
 
 	/* RFC 826 "Packet Reception": */
-	if ((hdr->hwtype != PP_HTONS(DPIP_IANA_HWTYPE_ETHERNET)) ||
-	    (hdr->hwlen != ETH_HWADDR_LEN) ||
-	    (hdr->protolen != sizeof(ip4_addr_t)) ||
-	    (hdr->proto != PP_HTONS(ETHTYPE_IP))) {
+	if (	    (hdr->arp_hardware != RTE_BE16(RTE_ARP_HRD_ETHER)) ||
+	    (hdr->arp_hlen != ETH_HWADDR_LEN) ||
+	    (hdr->arp_plen != sizeof(ip4_addr_t)) ||
+	    (hdr->arp_protocol != RTE_BE16(ETHTYPE_IP))) {
 		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
 			    DPIP_DBG_LEVEL_WARNING,
 			    ("etharp_input: packet dropped, wrong hw type, hwlen, proto, protolen or ethernet type (%"
 			     U16_F "/%" U16_F "/%" U16_F "/%" U16_F ")\n",
-			     hdr->hwtype, (u16_t) hdr->hwlen, hdr->proto,
-			     (u16_t) hdr->protolen));
+			     hdr->arp_hardware, (u16_t) hdr->arp_hlen, hdr->arp_protocol,
+			     (u16_t) hdr->arp_plen));
+		ETHARP_STATS_INC(etharp.proterr);
+		ETHARP_STATS_INC(etharp.drop);
+		rte_pktmbuf_free(p);
+		return;
+	}
+	/* RFC 1812 3.3.2: no host's link-layer address is a broadcast or
+	   multicast one (believed, every frame for it would go to all) */
+	if (!rte_is_valid_assigned_ether_addr(&hdr->arp_data.arp_sha)) {
 		ETHARP_STATS_INC(etharp.proterr);
 		ETHARP_STATS_INC(etharp.drop);
 		rte_pktmbuf_free(p);
@@ -707,10 +593,8 @@ void etharp_input(struct rte_mbuf *p, struct netif *netif)
 	}
 	ETHARP_STATS_INC(etharp.recv);
 
-	/* Copy struct ip4_addr_wordaligned to aligned ip4_addr, to support compilers without
-	 * structure packing (not using structure copy which breaks strict-aliasing rules). */
-	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&sipaddr, &hdr->sipaddr);
-	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&dipaddr, &hdr->dipaddr);
+	sipaddr.addr = hdr->arp_data.arp_sip;
+	dipaddr.addr = hdr->arp_data.arp_tip;
 
 	/* this interface is not configured? */
 	if (ip4_addr_isany_val(*netif_ip4_addr(netif))) {
@@ -728,52 +612,17 @@ void etharp_input(struct rte_mbuf *p, struct netif *netif)
 	   can result in directly sending the queued packets for this host.
 	   ARP message not directed to us?
 	   ->  update the source IP address in the cache, if present */
-	etharp_update_arp_entry(netif, &sipaddr, &(hdr->shwaddr),
+	etharp_update_arp_entry(netif, &sipaddr, &(hdr->arp_data.arp_sha),
 				for_us ? ETHARP_FLAG_TRY_HARD :
 				ETHARP_FLAG_FIND_ONLY);
 
-	/* now act on the message itself */
-	switch (hdr->opcode) {
-		/* ARP request? */
-	case PP_HTONS(ARP_REQUEST):
-		/* ARP request. If it asked for our address, we send out a
-		 * reply. In any case, we time-stamp any existing ARP entry,
-		 * and possibly send out an IP packet that was queued on it. */
-
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-			    ("etharp_input: incoming ARP request\n"));
-		/* ARP request for our address? */
-		if (for_us && !from_us) {
-			/* send ARP response */
-			etharp_raw(netif,
-				   (struct eth_addr *)netif->hwaddr,
-				   &hdr->shwaddr,
-				   (struct eth_addr *)netif->hwaddr,
-				   netif_ip4_addr(netif), &hdr->shwaddr,
-				   &sipaddr, ARP_REPLY);
-			/* we are not configured? */
-		} else if (ip4_addr_isany_val(*netif_ip4_addr(netif))) {
-			/* { for_us == 0 and netif->ip_addr.addr == 0 } */
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("etharp_input: we are unconfigured, ARP request ignored.\n"));
-			/* request was not directed to us */
-		} else {
-			/* { for_us == 0 and netif->ip_addr.addr != 0 } */
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("etharp_input: ARP request was not for us.\n"));
-		}
-		break;
-	case PP_HTONS(ARP_REPLY):
-		/* ARP reply. We already updated the ARP cache earlier. */
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-			    ("etharp_input: incoming ARP reply\n"));
-		break;
-	default:
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-			    ("etharp_input: ARP unknown opcode type %" S16_F
-			     "\n", dpip_htons(hdr->opcode)));
+	/* a request for our address gets a reply; a reply only updated the cache */
+	if (hdr->arp_opcode == RTE_BE16(ARP_REQUEST)) {
+		if (for_us && !from_us)
+			etharp_raw(netif, &hdr->arp_data.arp_sha,
+				   &hdr->arp_data.arp_sha, &sipaddr, ARP_REPLY);
+	} else if (hdr->arp_opcode != RTE_BE16(ARP_REPLY)) {
 		ETHARP_STATS_INC(etharp.err);
-		break;
 	}
 	/* free ARP packet */
 	rte_pktmbuf_free(p);
@@ -803,9 +652,9 @@ etharp_output_to_arp_index(struct netif *netif, struct rte_mbuf *q,
 		} else if (arp_table[arp_idx].ctime >=
 			   ARP_AGE_REREQUEST_USED_UNICAST) {
 			/* issue a unicast request (for 15 seconds) to prevent unnecessary broadcast */
-			if (etharp_request_dst
-			    (netif, &arp_table[arp_idx].ipaddr,
-			     &arp_table[arp_idx].ethaddr) == ERR_OK) {
+			if (etharp_raw(netif, &arp_table[arp_idx].ethaddr, &ethzero,
+				       &arp_table[arp_idx].ipaddr,
+				       ARP_REQUEST) == ERR_OK) {
 				arp_table[arp_idx].state =
 				    ETHARP_STATE_STABLE_REREQUESTING_1;
 			}
@@ -817,14 +666,93 @@ etharp_output_to_arp_index(struct netif *netif, struct rte_mbuf *q,
 }
 
 /**
+ * Queue a packet on the pending ARP entry for ipaddr, creating the entry
+ * and sending an ARP request if there is none (etharp_output found no
+ * stable entry). q is not freed by this function.
+ *
+ * @return
+ * - ERR_MEM No more ARP entries available, or could not queue the packet.
+ * - ERR_ARG Non-unicast address given, those will not appear in ARP cache.
+ */
+static err_t
+etharp_query(struct netif *netif, const ip4_addr_t *ipaddr, struct rte_mbuf *q)
+{
+	struct etharp_q_entry *new_entry;
+	unsigned int qlen = 0;
+	s16_t i;
+
+	/* non-unicast address? */
+	if (ip4_addr_isbroadcast(ipaddr, netif) ||
+	    ip4_addr_ismulticast(ipaddr) || ip4_addr_isany(ipaddr)) {
+		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
+			    ("etharp_query: will not add non-unicast IP address to ARP cache\n"));
+		return ERR_ARG;
+	}
+
+	i = etharp_find_entry(ipaddr, ETHARP_FLAG_TRY_HARD, netif);
+	if (i < 0) {
+		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
+			    ("etharp_query: could not create ARP entry, packet dropped\n"));
+		ETHARP_STATS_INC(etharp.memerr);
+		return (err_t) i;
+	}
+
+	if (arp_table[i].state == ETHARP_STATE_EMPTY) {
+		arp_table[i].state = ETHARP_STATE_PENDING;
+		/* if this request is lost, etharp_tmr re-sends it */
+		etharp_request(netif, ipaddr);
+	}
+	DPIP_ASSERT("arp_table[i].state == ETHARP_STATE_PENDING",
+		    arp_table[i].state == ETHARP_STATE_PENDING);
+
+	/* queue the packet, a reference to it is enough */
+	new_entry = (struct etharp_q_entry *)memp_malloc(MEMP_ARP_QUEUE);
+	if (new_entry == NULL) {
+		ETHARP_STATS_INC(etharp.memerr);
+		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
+			    ("etharp_query: could not queue packet %p (out of memory)\n",
+			     (void *)q));
+		return ERR_MEM;
+	}
+	rte_pktmbuf_refcnt_update(q, 1);
+	new_entry->next = NULL;
+	new_entry->p = q;
+	if (arp_table[i].q != NULL) {
+		/* queue was already existent, append the new entry to the end */
+		struct etharp_q_entry *r;
+		r = arp_table[i].q;
+		qlen++;
+		while (r->next != NULL) {
+			r = r->next;
+			qlen++;
+		}
+		r->next = new_entry;
+	} else {
+		/* queue did not exist, first item in queue */
+		arp_table[i].q = new_entry;
+	}
+	if (qlen >= ARP_QUEUE_LEN) {
+		struct etharp_q_entry *old;
+		old = arp_table[i].q;
+		arp_table[i].q = arp_table[i].q->next;
+		rte_pktmbuf_free(old->p);
+		memp_free(MEMP_ARP_QUEUE, old);
+	}
+	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
+		    ("etharp_query: queued packet %p on ARP entry %" S16_F "\n",
+		     (void *)q, i));
+	return ERR_OK;
+}
+
+/**
  * Resolve and fill-in Ethernet address header for outgoing IP packet.
  *
  * For IP multicast and broadcast, corresponding Ethernet addresses
  * are selected and the packet is transmitted on the link.
  *
- * For unicast addresses, the packet is submitted to etharp_query(). In
- * case the IP address is outside the local network, the IP address of
- * the gateway is used.
+ * For unicast addresses, the packet is sent to a stable ARP entry or
+ * queued on a pending one. In case the IP address is outside the local
+ * network, the IP address of the gateway is used.
  *
  * @param netif The dpIP network interface which the IP packet will be sent on.
  * @param q The mbuf(s) containing the IP packet to be sent.
@@ -855,12 +783,12 @@ etharp_output(struct netif *netif, struct rte_mbuf *q, const ip4_addr_t *ipaddr)
 		/* multicast destination IP address? */
 	} else if (ip4_addr_ismulticast(ipaddr)) {
 		/* Hash IP multicast address to MAC address. */
-		mcastaddr.addr[0] = LL_IP4_MULTICAST_ADDR_0;
-		mcastaddr.addr[1] = LL_IP4_MULTICAST_ADDR_1;
-		mcastaddr.addr[2] = LL_IP4_MULTICAST_ADDR_2;
-		mcastaddr.addr[3] = ip4_addr2(ipaddr) & 0x7f;
-		mcastaddr.addr[4] = ip4_addr3(ipaddr);
-		mcastaddr.addr[5] = ip4_addr4(ipaddr);
+		mcastaddr.addr_bytes[0] = LL_IP4_MULTICAST_ADDR_0;
+		mcastaddr.addr_bytes[1] = LL_IP4_MULTICAST_ADDR_1;
+		mcastaddr.addr_bytes[2] = LL_IP4_MULTICAST_ADDR_2;
+		mcastaddr.addr_bytes[3] = ip4_addr2(ipaddr) & 0x7f;
+		mcastaddr.addr_bytes[4] = ip4_addr3(ipaddr);
+		mcastaddr.addr_bytes[5] = ip4_addr4(ipaddr);
 		/* destination Ethernet address is multicast */
 		dest = &mcastaddr;
 		/* unicast destination IP address? */
@@ -883,20 +811,16 @@ etharp_output(struct netif *netif, struct rte_mbuf *q, const ip4_addr_t *ipaddr)
 				}
 			}
 		}
-#if DPIP_NETIF_HWADDRHINT
 		if (netif->hints != NULL) {
 			/* per-pcb cached entry was given */
 			netif_addr_idx_t etharp_cached_entry =
 			    netif->hints->addr_hint;
 			if (etharp_cached_entry < ARP_TABLE_SIZE) {
-#endif /* DPIP_NETIF_HWADDRHINT */
 				if ((arp_table[etharp_cached_entry].state >=
 				     ETHARP_STATE_STABLE) &&
-#if ETHARP_TABLE_MATCH_NETIF
 				    (arp_table[etharp_cached_entry].netif ==
 				     netif) &&
-#endif
-				    (ip4_addr_eq
+			    (ip4_addr_eq
 				     (dst_addr,
 				      &arp_table[etharp_cached_entry].
 				      ipaddr))) {
@@ -906,26 +830,21 @@ etharp_output(struct netif *netif, struct rte_mbuf *q, const ip4_addr_t *ipaddr)
 									  q,
 									  etharp_cached_entry);
 				}
-#if DPIP_NETIF_HWADDRHINT
 			}
 		}
-#endif /* DPIP_NETIF_HWADDRHINT */
 
 		/* find stable entry: do this here since this is a critical path for
 		   throughput and etharp_find_entry() is kind of slow */
 		for (i = 0; i < ARP_TABLE_SIZE; i++) {
 			if ((arp_table[i].state >= ETHARP_STATE_STABLE) &&
-#if ETHARP_TABLE_MATCH_NETIF
 			    (arp_table[i].netif == netif) &&
-#endif
-			    (ip4_addr_eq(dst_addr, &arp_table[i].ipaddr))) {
+			(ip4_addr_eq(dst_addr, &arp_table[i].ipaddr))) {
 				/* found an existing, stable entry */
 				ETHARP_SET_ADDRHINT(netif, i);
 				return etharp_output_to_arp_index(netif, q, i);
 			}
 		}
-		/* no stable entry found, use the (slower) query function:
-		   queue on destination Ethernet address belonging to ipaddr */
+		/* no stable entry found: queue on a pending one */
 		return etharp_query(netif, dst_addr, q);
 	}
 
@@ -934,301 +853,6 @@ etharp_output(struct netif *netif, struct rte_mbuf *q, const ip4_addr_t *ipaddr)
 	/* send packet directly on the link */
 	return ethernet_output(netif, q, (struct eth_addr *)(netif->hwaddr),
 			       dest, ETHTYPE_IP);
-}
-
-/**
- * Send an ARP request for the given IP address and/or queue a packet.
- *
- * If the IP address was not yet in the cache, a pending ARP cache entry
- * is added and an ARP request is sent for the given address. The packet
- * is queued on this entry.
- *
- * If the IP address was already pending in the cache, a new ARP request
- * is sent for the given address. The packet is queued on this entry.
- *
- * If the IP address was already stable in the cache, and a packet is
- * given, it is directly sent and no ARP request is sent out.
- *
- * If the IP address was already stable in the cache, and no packet is
- * given, an ARP request is sent out.
- *
- * @param netif The dpIP network interface on which ipaddr
- * must be queried for.
- * @param ipaddr The IP address to be resolved.
- * @param q If non-NULL, a pbuf that must be delivered to the IP address.
- * q is not freed by this function.
- *
- * @note q must only be ONE packet, not a packet queue!
- *
- * @return
- * - ERR_BUF Could not make room for Ethernet header.
- * - ERR_MEM Hardware address unknown, and no more ARP entries available
- *   to query for address or queue the packet.
- * - ERR_MEM Could not queue packet due to memory shortage.
- * - ERR_RTE No route to destination (no gateway to external networks).
- * - ERR_ARG Non-unicast address given, those will not appear in ARP cache.
- *
- */
-err_t
-etharp_query(struct netif *netif, const ip4_addr_t *ipaddr, struct rte_mbuf *q)
-{
-	struct eth_addr *srcaddr = (struct eth_addr *)netif->hwaddr;
-	err_t result = ERR_MEM;
-	int is_new_entry = 0;
-	s16_t i_err;
-	netif_addr_idx_t i;
-
-	/* non-unicast address? */
-	if (ip4_addr_isbroadcast(ipaddr, netif) ||
-	    ip4_addr_ismulticast(ipaddr) || ip4_addr_isany(ipaddr)) {
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-			    ("etharp_query: will not add non-unicast IP address to ARP cache\n"));
-		return ERR_ARG;
-	}
-
-	/* find entry in ARP cache, ask to create entry if queueing packet */
-	i_err = etharp_find_entry(ipaddr, ETHARP_FLAG_TRY_HARD, netif);
-
-	/* could not find or create entry? */
-	if (i_err < 0) {
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-			    ("etharp_query: could not create ARP entry\n"));
-		if (q) {
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("etharp_query: packet dropped\n"));
-			ETHARP_STATS_INC(etharp.memerr);
-		}
-		return (err_t) i_err;
-	}
-	DPIP_ASSERT("type overflow", (size_t)i_err < NETIF_ADDR_IDX_MAX);
-	i = (netif_addr_idx_t) i_err;
-
-	/* mark a fresh entry as pending (we just sent a request) */
-	if (arp_table[i].state == ETHARP_STATE_EMPTY) {
-		is_new_entry = 1;
-		arp_table[i].state = ETHARP_STATE_PENDING;
-		/* record network interface for re-sending arp request in etharp_tmr */
-		arp_table[i].netif = netif;
-	}
-
-	/* { i is either a STABLE or (new or existing) PENDING entry } */
-	DPIP_ASSERT("arp_table[i].state == PENDING or STABLE",
-		    ((arp_table[i].state == ETHARP_STATE_PENDING) ||
-		     (arp_table[i].state >= ETHARP_STATE_STABLE)));
-
-	/* do we have a new entry? or an implicit query request? */
-	if (is_new_entry || (q == NULL)) {
-		/* try to resolve it; send out ARP request */
-		result = etharp_request(netif, ipaddr);
-		if (result != ERR_OK) {
-			/* ARP request couldn't be sent */
-			/* We don't re-send arp request in etharp_tmr, but we still queue packets,
-			   since this failure could be temporary, and the next packet calling
-			   etharp_query again could lead to sending the queued packets. */
-		} else {
-			/* ARP request successfully sent */
-			if ((arp_table[i].state == ETHARP_STATE_PENDING)
-			    && !is_new_entry) {
-				/* A new ARP request has been sent for a pending entry. Reset the ctime to
-				   not let it expire too fast. */
-				DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-					    ("etharp_query: reset ctime for entry %"
-					     S16_F "\n", (s16_t) i));
-				arp_table[i].ctime = 0;
-			}
-		}
-		if (q == NULL) {
-			return result;
-		}
-	}
-
-	/* packet given? */
-	DPIP_ASSERT("q != NULL", q != NULL);
-	/* stable entry? */
-	if (arp_table[i].state >= ETHARP_STATE_STABLE) {
-		/* we have a valid IP->Ethernet address mapping */
-		ETHARP_SET_ADDRHINT(netif, i);
-		/* send the packet */
-		result =
-		    ethernet_output(netif, q, srcaddr, &(arp_table[i].ethaddr),
-				    ETHTYPE_IP);
-		/* pending entry? (either just created or already pending */
-	} else if (arp_table[i].state == ETHARP_STATE_PENDING) {
-		/* entry is still pending, queue the given packet 'q'
-		   (no copy needed. referencing the old pbuf is enough) */
-		struct rte_mbuf *p = q;
-		rte_pktmbuf_refcnt_update(p, 1);
-		/* packet could be taken over? */
-		if (p != NULL) {
-			/* queue packet ... */
-#if ARP_QUEUEING
-			struct etharp_q_entry *new_entry;
-			/* allocate a new arp queue entry */
-			new_entry =
-			    (struct etharp_q_entry *)
-			    memp_malloc(MEMP_ARP_QUEUE);
-			if (new_entry != NULL) {
-				unsigned int qlen = 0;
-				new_entry->next = NULL;
-				new_entry->p = p;
-				if (arp_table[i].q != NULL) {
-					/* queue was already existent, append the new entry to the end */
-					struct etharp_q_entry *r;
-					r = arp_table[i].q;
-					qlen++;
-					while (r->next != NULL) {
-						r = r->next;
-						qlen++;
-					}
-					r->next = new_entry;
-				} else {
-					/* queue did not exist, first item in queue */
-					arp_table[i].q = new_entry;
-				}
-#if ARP_QUEUE_LEN
-				if (qlen >= ARP_QUEUE_LEN) {
-					struct etharp_q_entry *old;
-					old = arp_table[i].q;
-					arp_table[i].q = arp_table[i].q->next;
-					rte_pktmbuf_free(old->p);
-					memp_free(MEMP_ARP_QUEUE, old);
-				}
-#endif
-				DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-					    ("etharp_query: queued packet %p on ARP entry %"
-					     U16_F "\n", (void *)q, i));
-				result = ERR_OK;
-			} else {
-				/* the pool MEMP_ARP_QUEUE is empty */
-				rte_pktmbuf_free(p);
-				DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-					    ("etharp_query: could not queue a copy of PBUF_REF packet %p (out of memory)\n",
-					     (void *)q));
-				result = ERR_MEM;
-			}
-#else /* ARP_QUEUEING */
-			/* always queue one packet per ARP request only, freeing a previously queued packet */
-			if (arp_table[i].q != NULL) {
-				DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-					    ("etharp_query: dropped previously queued packet %p for ARP entry %"
-					     U16_F "\n", (void *)q, (u16_t) i));
-				rte_pktmbuf_free(arp_table[i].q);
-			}
-			arp_table[i].q = p;
-			result = ERR_OK;
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("etharp_query: queued packet %p on ARP entry %"
-				     U16_F "\n", (void *)q, (u16_t) i));
-#endif /* ARP_QUEUEING */
-		} else {
-			ETHARP_STATS_INC(etharp.memerr);
-			DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-				    ("etharp_query: could not queue a copy of PBUF_REF packet %p (out of memory)\n",
-				     (void *)q));
-			result = ERR_MEM;
-		}
-	}
-	return result;
-}
-
-/**
- * Send a raw ARP packet (opcode and all addresses can be modified)
- *
- * @param netif the dpip network interface on which to send the ARP packet
- * @param ethsrc_addr the source MAC address for the ethernet header
- * @param ethdst_addr the destination MAC address for the ethernet header
- * @param hwsrc_addr the source MAC address for the ARP protocol header
- * @param ipsrc_addr the source IP address for the ARP protocol header
- * @param hwdst_addr the destination MAC address for the ARP protocol header
- * @param ipdst_addr the destination IP address for the ARP protocol header
- * @param opcode the type of the ARP packet
- * @return ERR_OK if the ARP packet has been sent
- *         ERR_MEM if the ARP packet couldn't be allocated
- *         any other err_t on failure
- */
-static err_t
-etharp_raw(struct netif *netif, const struct eth_addr *ethsrc_addr,
-	   const struct eth_addr *ethdst_addr,
-	   const struct eth_addr *hwsrc_addr, const ip4_addr_t *ipsrc_addr,
-	   const struct eth_addr *hwdst_addr, const ip4_addr_t *ipdst_addr,
-	   const u16_t opcode)
-{
-	struct rte_mbuf *p;
-	err_t result = ERR_OK;
-	struct etharp_hdr *hdr;
-
-	DPIP_ASSERT("netif != NULL", netif != NULL);
-
-	/* allocate a pbuf for the outgoing ARP request packet */
-	p = pbuf_alloc(PBUF_LINK, SIZEOF_ETHARP_HDR, PBUF_RAM);
-	/* could allocate a pbuf for an ARP request? */
-	if (p == NULL) {
-		DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE |
-			    DPIP_DBG_LEVEL_SERIOUS,
-			    ("etharp_raw: could not allocate pbuf for ARP request.\n"));
-		ETHARP_STATS_INC(etharp.memerr);
-		return ERR_MEM;
-	}
-	DPIP_ASSERT("check that first pbuf can hold struct etharp_hdr",
-		    (rte_pktmbuf_data_len(p) >= SIZEOF_ETHARP_HDR));
-
-	hdr = rte_pktmbuf_mtod(p, struct etharp_hdr *);
-	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
-		    ("etharp_raw: sending raw ARP packet.\n"));
-	hdr->opcode = dpip_htons(opcode);
-
-	DPIP_ASSERT
-	    ("netif->hwaddr_len must be the same as ETH_HWADDR_LEN for etharp!",
-	     (netif->hwaddr_len == ETH_HWADDR_LEN));
-
-	/* Write the ARP MAC-Addresses */
-	SMEMCPY(&hdr->shwaddr, hwsrc_addr, ETH_HWADDR_LEN);
-	SMEMCPY(&hdr->dhwaddr, hwdst_addr, ETH_HWADDR_LEN);
-	/* Copy struct ip4_addr_wordaligned to aligned ip4_addr, to support compilers without
-	 * structure packing. */
-	IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&hdr->sipaddr, ipsrc_addr);
-	IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&hdr->dipaddr, ipdst_addr);
-
-	hdr->hwtype = PP_HTONS(DPIP_IANA_HWTYPE_ETHERNET);
-	hdr->proto = PP_HTONS(ETHTYPE_IP);
-	/* set hwlen and protolen */
-	hdr->hwlen = ETH_HWADDR_LEN;
-	hdr->protolen = sizeof(ip4_addr_t);
-
-	/* send ARP query */
-	{
-		ethernet_output(netif, p, ethsrc_addr, ethdst_addr,
-				ETHTYPE_ARP);
-	}
-
-	ETHARP_STATS_INC(etharp.xmit);
-	/* free ARP query packet */
-	rte_pktmbuf_free(p);
-	p = NULL;
-	/* could not allocate pbuf for ARP request */
-
-	return result;
-}
-
-/**
- * Send an ARP request packet asking for ipaddr to a specific eth address.
- * Used to send unicast request to refresh the ARP table just before an entry
- * times out
- *
- * @param netif the dpip network interface on which to send the request
- * @param ipaddr the IP address for which to ask
- * @param hw_dst_addr the ethernet address to send this packet to
- * @return ERR_OK if the request has been sent
- *         ERR_MEM if the ARP packet couldn't be allocated
- *         any other err_t on failure
- */
-static err_t
-etharp_request_dst(struct netif *netif, const ip4_addr_t *ipaddr,
-		   const struct eth_addr *hw_dst_addr)
-{
-	return etharp_raw(netif, (struct eth_addr *)netif->hwaddr, hw_dst_addr,
-			  (struct eth_addr *)netif->hwaddr,
-			  netif_ip4_addr(netif), &ethzero, ipaddr, ARP_REQUEST);
 }
 
 /**
@@ -1244,7 +868,5 @@ err_t etharp_request(struct netif *netif, const ip4_addr_t *ipaddr)
 {
 	DPIP_DEBUGF(ETHARP_DEBUG | DPIP_DBG_TRACE,
 		    ("etharp_request: sending ARP request.\n"));
-	return etharp_request_dst(netif, ipaddr, &ethbroadcast);
+	return etharp_raw(netif, &ethbroadcast, &ethzero, ipaddr, ARP_REQUEST);
 }
-
-#endif /* DPIP_ARP */

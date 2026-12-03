@@ -1,158 +1,184 @@
-/*
+/* SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2001-2004 Swedish Institute of Computer Science.
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without modification,
- * are permitted provided that the following conditions are met:
- *
- * 1. Redistributions of source code must retain the above copyright notice,
- *    this list of conditions and the following disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright notice,
- *    this list of conditions and the following disclaimer in the documentation
- *    and/or other materials provided with the distribution.
- * 3. The name of the author may not be used to endorse or promote products
- *    derived from this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
- * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
- * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
- * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
- * OF SUCH DAMAGE.
- *
- * This file is part of the dpIP TCP/IP stack.
- *
- * Author: Adam Dunkels <adam@sics.se>
- *         Simon Goldschmidt
- *
+ * Copyright (c) 2025 Isaac Boukris
  */
+
+#include <errno.h>
+#include <stdlib.h>
 
 #include "dpip/opt.h"
-
+#include "dpip/debug.h"
+#include "dpip/sys.h"
 #include "dpip/timeouts.h"
-#include "dpip/priv/tcp_priv.h"
-
-#include "dpip/def.h"
-#include "dpip/memp.h"
-
 #include "dpip/etharp.h"
 #include "dpip/nd6.h"
-#include "dpip/sys.h"
-#include "dpip/pbuf.h"
 
-#include <rte_timer.h>
-#include <rte_lcore.h>
+#include <rte_cycles.h>
 
-static RTE_DEFINE_PER_LCORE(uint32_t, timer_data_id);
+/* The instance's pending timers: a binary heap on expiry.  Each timer
+   keeps its position, so arming, moving and stopping are O(log n), and
+   sys_check_timeouts() takes the due ones off one at a time, so a
+   callback finds the heap as it left it.  Nothing is shared between
+   lcores. */
+static __thread struct {
+	struct dpip_timer **t;
+	uint32_t n, cap;
+} heap;
 
-#define HANDLER(x) x
-
-/** This array contains all stack-internal cyclic timers. To get the number of
- * timers, use RTE_DIM() */
-struct dpip_cyclic_timer dpip_cyclic_timers[] = {
-#if DPIP_TCP
-	/* The TCP timer is a special case: it does not have to run always and
-	   is triggered to start from TCP using tcp_timer_needed() */
-	{TCP_TMR_INTERVAL, HANDLER(tcp_tmr), {0}},
-#endif /* DPIP_TCP */
-#if IP_REASSEMBLY
-	{IP_TMR_INTERVAL, HANDLER(ip_reass_tmr), {0}},
-#endif /* IP_REASSEMBLY */
-#if DPIP_ARP
-	{ARP_TMR_INTERVAL, HANDLER(etharp_tmr), {0}},
-#endif /* DPIP_ARP */
-	{ND6_TMR_INTERVAL, HANDLER(nd6_tmr), {0}},
-#if DPIP_IPV6_REASS
-	{IP6_REASS_TMR_INTERVAL, HANDLER(ip6_reass_tmr), {0}},
-#endif /* DPIP_IPV6_REASS */
-};
-
-const int dpip_num_cyclic_timers = RTE_DIM(dpip_cyclic_timers);
-
-#if DPIP_TIMERS
-
-/**
- * Timer callback function that calls cyclic->handler() and reschedules itself.
- *
- * @param arg unused argument
- */
-static void dpip_cyclic_timer(struct rte_timer *tim)
+static void heap_set(uint32_t i, struct dpip_timer *t)
 {
-	const struct dpip_cyclic_timer *cyclic =
-	    (const struct dpip_cyclic_timer *)tim->arg;
-
-	cyclic->handler();
+	heap.t[i] = t;
+	t->pos = i + 1;
 }
 
-/** Initialize this module */
-void sys_timeouts_init(void)
+static void heap_up(uint32_t i)
 {
-	int err;
-	size_t i;
+	struct dpip_timer *t = heap.t[i];
 
-	err = rte_timer_subsystem_init();
-	if (err != 0) {
-		DPIP_DEBUGF(TIMERS_DEBUG,
-			    ("warn: rte_timer_subsystem_init() returned %d\n",
-			     err));
+	while (i > 0 && heap.t[(i - 1) / 2]->expire > t->expire) {
+		heap_set(i, heap.t[(i - 1) / 2]);
+		i = (i - 1) / 2;
 	}
+	heap_set(i, t);
+}
 
-	err = rte_timer_data_alloc(&RTE_PER_LCORE(timer_data_id));
-	if (err != 0) {
-		DPIP_DEBUGF(TIMERS_DEBUG,
-			    ("warn: rte_timer_data_alloc() returned %d\n",
-			     err));
-		//TODO return err..
+static void heap_down(uint32_t i)
+{
+	struct dpip_timer *t = heap.t[i];
+
+	for (;;) {
+		uint32_t m = 2 * i + 1;
+
+		if (m >= heap.n)
+			break;
+		if (m + 1 < heap.n && heap.t[m + 1]->expire < heap.t[m]->expire)
+			m++;
+		if (heap.t[m]->expire >= t->expire)
+			break;
+		heap_set(i, heap.t[m]);
+		i = m;
 	}
+	heap_set(i, t);
+}
 
-	/* tcp_tmr() at index 0 is started on demand */
-	for (i = 0; i < RTE_DIM(dpip_cyclic_timers); i++) {
-		/* we have to cast via size_t to get rid of const warning
-		   (this is OK as cyclic_timer() casts back to const* */
-		uint64_t interval_cyc;
+static void heap_remove(struct dpip_timer *t)
+{
+	uint32_t i = t->pos - 1;
 
-		interval_cyc =
-		    dpip_cyclic_timers[i].interval_ms * rte_get_timer_hz() /
-		    MS_PER_S;
+	t->pos = 0;
+	if (i != --heap.n) {
+		heap_set(i, heap.t[heap.n]);
+		heap_down(i);
+		heap_up(i);
+	}
+}
 
-		rte_timer_init(&dpip_cyclic_timers[i].timer);
+void dpip_timer_init(struct dpip_timer *t, void (*fn)(void *arg), void *arg)
+{
+	t->fn = fn;
+	t->arg = arg;
+	t->pos = 0;
+	t->expire = 0;
+}
 
-		err =
-		    rte_timer_alt_reset(RTE_PER_LCORE(timer_data_id),
-					&dpip_cyclic_timers[i].timer,
-					interval_cyc, PERIODICAL,
-					rte_lcore_id(), NULL,
-					&dpip_cyclic_timers[i]);
-		if (err != 0) {
-			DPIP_DEBUGF(TIMERS_DEBUG,
-				    ("warn: rte_timer_alt_reset() returned %d\n",
-				     err));
+int dpip_timer_arm_us(struct dpip_timer *t, uint64_t us)
+{
+	uint64_t hz = rte_get_timer_hz();
+
+	/* in two parts: the product overflows past about 100 minutes at 3 GHz */
+	t->expire = rte_get_timer_cycles() + us / US_PER_S * hz +
+		    us % US_PER_S * hz / US_PER_S;
+	if (t->pos != 0) {
+		heap_down(t->pos - 1);
+		heap_up(t->pos - 1);
+		return 0;
+	}
+	if (heap.n == heap.cap) {
+		uint32_t cap = heap.cap != 0 ? 2 * heap.cap : 64;
+		struct dpip_timer **a = realloc(heap.t, cap * sizeof(*a));
+
+		if (a == NULL) {
+			DPIP_LOG(ERR, "dpip_timer_arm_us: no memory for %u timers\n", cap);
+			return -ENOMEM;
 		}
+		heap.t = a;
+		heap.cap = cap;
 	}
+	heap_set(heap.n++, t);
+	heap_up(heap.n - 1);
+	return 0;
 }
 
-/**
- * @ingroup dpip_nosys
- * Handle timeouts. Uses sys_now() to call timeout
- * handler functions when timeouts expire.
- *
- * Must be called periodically from your main loop.
- */
+void dpip_timer_stop(struct dpip_timer *t)
+{
+	if (t->pos != 0)
+		heap_remove(t);
+}
+
+int dpip_timer_pending(const struct dpip_timer *t)
+{
+	return t->pos != 0;
+}
+
+/* The due timers, each taken off before its callback runs: one that
+   re-arms itself goes back behind now, so a pass ends. */
 void sys_check_timeouts(void)
 {
-	int err;
-	err =
-	    rte_timer_alt_manage(RTE_PER_LCORE(timer_data_id), NULL, 0,
-				 dpip_cyclic_timer);
-	if (err != 0) {
-		DPIP_DEBUGF(TIMERS_DEBUG,
-			    ("warn: rte_timer_alt_manage() returned %d\n",
-			     err));
+	uint64_t now = rte_get_timer_cycles();
+
+	while (heap.n > 0 && heap.t[0]->expire <= now) {
+		struct dpip_timer *t = heap.t[0];
+
+		heap_remove(t);
+		t->fn(t->arg);
 	}
 }
 
-#endif /* DPIP_TIMERS */
+/* Stack-internal periodic timers.  Each is re-armed from the time it ran,
+   not from when it was due: after the poll loop stalls, that would replay
+   every missed tick back to back. */
+static __thread struct cyclic_timer {
+	uint32_t interval_ms;
+	void (*handler)(void);
+	struct dpip_timer timer;
+} cyclic_timers[] = {
+	{ ARP_TMR_INTERVAL, etharp_tmr, { .fn = NULL } },
+	{ ND6_TMR_INTERVAL, nd6_tmr, { .fn = NULL } },
+};
+
+static void cyclic_timer_fired(void *arg)
+{
+	struct cyclic_timer *c = arg;
+
+	c->handler();
+	/* cannot fail: the slot it just left is free */
+	dpip_timer_arm_us(&c->timer, (uint64_t)c->interval_ms * 1000);
+}
+
+int sys_timeouts_init(void)
+{
+	size_t i;
+
+	for (i = 0; i < RTE_DIM(cyclic_timers); i++) {
+		struct cyclic_timer *c = &cyclic_timers[i];
+		int err;
+
+		dpip_timer_init(&c->timer, cyclic_timer_fired, c);
+		err = dpip_timer_arm_us(&c->timer, (uint64_t)c->interval_ms * 1000);
+		if (err != 0) {
+			sys_timeouts_fini();
+			return err;
+		}
+	}
+	return 0;
+}
+
+void sys_timeouts_fini(void)
+{
+	/* the pcbs took theirs with them; the application's are cancelled too */
+	while (heap.n > 0)
+		heap.t[--heap.n]->pos = 0;
+	free(heap.t);
+	heap.t = NULL;
+	heap.cap = 0;
+}

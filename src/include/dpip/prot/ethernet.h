@@ -39,78 +39,25 @@
 
 #include "dpip/arch.h"
 #include "dpip/prot/ieee.h"
+#include <rte_ether.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#ifndef ETH_HWADDR_LEN
-#ifdef ETHARP_HWADDR_LEN
-#define ETH_HWADDR_LEN    ETHARP_HWADDR_LEN	/* compatibility mode */
-#else
-#define ETH_HWADDR_LEN    6
-#endif
-#endif
+#define ETH_HWADDR_LEN    RTE_ETHER_ADDR_LEN
 
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/bpstruct.h"
-#endif
-PACK_STRUCT_BEGIN
-/** An Ethernet MAC address */
-    struct eth_addr {
-	PACK_STRUCT_FLD_8(u8_t addr[ETH_HWADDR_LEN]);
-} PACK_STRUCT_STRUCT;
- PACK_STRUCT_END
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/epstruct.h"
-#endif
-/** Initialize a struct eth_addr with its 6 bytes (takes care of correct braces) */
-#define ETH_ADDR(b0, b1, b2, b3, b4, b5) {{b0, b1, b2, b3, b4, b5}}
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/bpstruct.h"
-#endif
- PACK_STRUCT_BEGIN
-/** Ethernet header */
-    struct eth_hdr {
-#if ETH_PAD_SIZE
-	PACK_STRUCT_FLD_8(u8_t padding[ETH_PAD_SIZE]);
-#endif
-	PACK_STRUCT_FLD_S(struct eth_addr dest);
-	 PACK_STRUCT_FLD_S(struct eth_addr src);
-	 PACK_STRUCT_FIELD(u16_t type);
-} PACK_STRUCT_STRUCT;
- PACK_STRUCT_END
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/epstruct.h"
-#endif
-#define SIZEOF_ETH_HDR (14 + ETH_PAD_SIZE)
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/bpstruct.h"
-#endif
- PACK_STRUCT_BEGIN
-/** VLAN header inserted between ethernet header and payload
- * if 'type' in ethernet header is ETHTYPE_VLAN.
- * See IEEE802.Q */
-    struct eth_vlan_hdr {
-	PACK_STRUCT_FIELD(u16_t prio_vid);
-	PACK_STRUCT_FIELD(u16_t tpid);
-} PACK_STRUCT_STRUCT;
- PACK_STRUCT_END
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/epstruct.h"
-#endif
-#define SIZEOF_VLAN_HDR 4
-#define VLAN_ID(vlan_hdr) (dpip_htons((vlan_hdr)->prio_vid) & 0xFFF)
+#define eth_addr rte_ether_addr
+#define eth_hdr rte_ether_hdr
+
+#define SIZEOF_ETH_HDR  RTE_ETHER_HDR_LEN
+#define SIZEOF_VLAN_HDR  RTE_VLAN_HLEN
+
 /** The 24-bit IANA IPv4-multicast OUI is 01-00-5e: */
 #define LL_IP4_MULTICAST_ADDR_0 0x01
 #define LL_IP4_MULTICAST_ADDR_1 0x00
 #define LL_IP4_MULTICAST_ADDR_2 0x5e
-/** IPv6 multicast uses this prefix */
-#define LL_IP6_MULTICAST_ADDR_0 0x33
-#define LL_IP6_MULTICAST_ADDR_1 0x33
-/* eth_addr_cmp is deprecated, use eth_addr_eq */
-#define eth_addr_cmp(addr1, addr2) eth_addr_eq((addr1), (addr2))
-#define eth_addr_eq(addr1, addr2) (memcmp((addr1)->addr, (addr2)->addr, ETH_HWADDR_LEN) == 0)
+
 #ifdef __cplusplus
 }
 #endif

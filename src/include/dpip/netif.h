@@ -1,6 +1,6 @@
 /**
  * @file
- * netif API (to be used from TCPIP thread)
+ * Network interfaces
  */
 
 /*
@@ -43,7 +43,6 @@
 
 #include "dpip/ip_addr.h"
 
-#include "dpip/def.h"
 #include "dpip/pbuf.h"
 #include "dpip/stats.h"
 
@@ -51,296 +50,112 @@
 extern "C" {
 #endif
 
-/* Throughout this file, IP addresses are expected to be in
- * the same byte order as in IP_PCB. */
-
-/** Must be the maximum of all used hardware address lengths
-    across all types of interfaces in use.
-    This does not have to be changed, normally. */
-#ifndef NETIF_MAX_HWADDR_LEN
 #define NETIF_MAX_HWADDR_LEN 6U
-#endif
 
-/** The size of a fully constructed netif name which the
- * netif can be identified by in APIs. Composed of
- * 2 chars, 3 (max) digits, and 1 \0
- */
-#define NETIF_NAMESIZE 6
-
-/**
- * @defgroup netif_flags Flags
- * @ingroup netif
- * @{
- */
-
-/** Whether the network interface is 'up'. This is
- * a software flag used to control whether this network
- * interface is enabled and processes traffic.
- * It must be set by the startup code before this netif can be used
- * (also for dhcp/autoip).
- */
+/* Flags.  UP is administrative (netif_set_up()); LINK_UP is the driver's
+   or the application's report of the link (netif_set_link_up()); the
+   others describe the link and are set by the driver's init function. */
 #define NETIF_FLAG_UP           0x01U
-/** If set, the netif has broadcast capability.
- * Set by the netif driver in its init function. */
 #define NETIF_FLAG_BROADCAST    0x02U
-/** If set, the interface has an active link
- *  (set by the network interface driver).
- * Either set by the netif driver in its init function (if the link
- * is up at that time) or at a later point once the link comes up
- * (if link detection is supported by the hardware). */
 #define NETIF_FLAG_LINK_UP      0x04U
-/** If set, the netif is an ethernet device using ARP.
- * Set by the netif driver in its init function.
- * Used to check input packet types and use of DHCP. */
-#define NETIF_FLAG_ETHARP       0x08U
-/** If set, the netif is an ethernet device. It might not use
- * ARP or TCP/IP if it is used for PPPoE only.
- */
+#define NETIF_FLAG_ETHARP       0x08U	/* Ethernet with ARP */
 #define NETIF_FLAG_ETHERNET     0x10U
-/** If set, the netif has IGMP capability.
- * Set by the netif driver in its init function. */
-#define NETIF_FLAG_IGMP         0x20U
-/** If set, the netif has MLD6 capability.
- * Set by the netif driver in its init function. */
-#define NETIF_FLAG_MLD6         0x40U
 
-/**
- * @}
- */
-
-#if DPIP_CHECKSUM_CTRL_PER_NETIF
+/* chksum_flags: which checksums the stack computes on output.  netif_add()
+   sets all of them; a driver whose device computes the IPv4, TCP or UDP one
+   clears its bit, and the stack then marks the mbuf for it (ol_flags,
+   l2/l3/l4_len, the pseudo-header sum).  Input checksums are always
+   verified, by the device's ol_flags verdict when it gives one. */
 #define NETIF_CHECKSUM_GEN_IP       0x0001
 #define NETIF_CHECKSUM_GEN_UDP      0x0002
 #define NETIF_CHECKSUM_GEN_TCP      0x0004
-#define NETIF_CHECKSUM_GEN_ICMP     0x0008
-#define NETIF_CHECKSUM_GEN_ICMP6    0x0010
-#define NETIF_CHECKSUM_CHECK_IP     0x0100
-#define NETIF_CHECKSUM_CHECK_UDP    0x0200
-#define NETIF_CHECKSUM_CHECK_TCP    0x0400
-#define NETIF_CHECKSUM_CHECK_ICMP   0x0800
-#define NETIF_CHECKSUM_CHECK_ICMP6  0x1000
 #define NETIF_CHECKSUM_ENABLE_ALL   0xFFFF
 #define NETIF_CHECKSUM_DISABLE_ALL  0x0000
-#endif				/* DPIP_CHECKSUM_CTRL_PER_NETIF */
 
 struct netif;
 
-/** MAC Filter Actions, these are passed to a netif's igmp_mac_filter or
- * mld_mac_filter callback function. */
-enum netif_mac_filter_action {
-  /** Delete a filter entry */
-	NETIF_DEL_MAC_FILTER = 0,
-  /** Add a filter entry */
-	NETIF_ADD_MAC_FILTER = 1
-};
-
-/** Function prototype for netif init functions. Set up flags and output/linkoutput
- * callback functions in this function.
- *
- * @param netif The netif to initialize
- */
+/* The driver: fills in hwaddr, hwaddr_len, mtu, flags and the output
+   functions below, and deinit when it has something to release.  Anything
+   but ERR_OK fails netif_add(). */
 typedef err_t(*netif_init_fn) (struct netif * netif);
-/** Function prototype for netif->input functions. This function is saved as 'input'
- * callback function in the netif struct. Call it when a packet has been received.
- *
- * @param p The received packet, copied into a pbuf
- * @param inp The netif which received the packet
- * @return ERR_OK if the packet was handled
- *         != ERR_OK is the packet was NOT handled, in this case, the caller has
- *                   to free the pbuf
- */
-typedef err_t(*netif_input_fn) (struct rte_mbuf * p, struct netif * inp);
 
-/** Function prototype for netif->output functions. Called by dpIP when a packet
- * shall be sent. For ethernet netif, set this to 'etharp_output' and set
- * 'linkoutput'.
- *
- * @param netif The netif which shall send a packet
- * @param p The packet to send (p->payload points to IP header)
- * @param ipaddr The IP address to which the packet shall be sent
- */
+/* IP packet out (data at the IP header) to the next hop ipaddr; on
+   Ethernet etharp_output() and ethip6_output(), which resolve the link
+   address and call linkoutput.  The caller keeps its mbuf. */
 typedef err_t(*netif_output_fn) (struct netif * netif, struct rte_mbuf * p,
 				 const ip4_addr_t * ipaddr);
-
-/** Function prototype for netif->output_ip6 functions. Called by dpIP when a packet
- * shall be sent. For ethernet netif, set this to 'ethip6_output' and set
- * 'linkoutput'.
- *
- * @param netif The netif which shall send a packet
- * @param p The packet to send (p->payload points to IP header)
- * @param ipaddr The IPv6 address to which the packet shall be sent
- */
 typedef err_t(*netif_output_ip6_fn) (struct netif * netif, struct rte_mbuf * p,
 				     const ip6_addr_t * ipaddr);
 
-/** Function prototype for netif->linkoutput functions. Only used for ethernet
- * netifs. This function is called by ARP when a packet shall be sent.
- *
- * @param netif The netif which shall send a packet
- * @param p The packet to send (raw ethernet packet)
- */
+/* A complete frame onto the link.  The stack keeps its reference to p
+   (TCP may retransmit it), so a driver that transmits asynchronously takes
+   one of its own: rte_pktmbuf_refcnt_update(p, 1). */
 typedef err_t(*netif_linkoutput_fn) (struct netif * netif, struct rte_mbuf * p);
-/** Function prototype for netif status- or link-callback functions. */
 typedef void (*netif_status_callback_fn)(struct netif * netif);
 
-#if (DPIP_ARP && (ARP_TABLE_SIZE > 0x7f)) || (DPIP_ND6_NUM_DESTINATIONS > 0x7f)
-typedef u16_t netif_addr_idx_t;
-#define NETIF_ADDR_IDX_MAX 0x7FFF
-#else
 typedef u8_t netif_addr_idx_t;
 #define NETIF_ADDR_IDX_MAX 0x7F
-#endif
 
-#if DPIP_NETIF_HWADDRHINT || DPIP_VLAN_PCP
-#define DPIP_NETIF_USE_HINTS              1
+/* A pcb's memory of the ARP/ND6 entry last used, to skip the lookup. */
 struct netif_hint {
-#if DPIP_NETIF_HWADDRHINT
 	u8_t addr_hint;
-#endif
-#if DPIP_VLAN_PCP
-  /** VLAN hader is set if this is >= 0 (but must be <= 0xFFFF) */
-	s32_t tci;
-#endif
 };
-#else				/* DPIP_NETIF_HWADDRHINT || DPIP_VLAN_PCP */
-#define DPIP_NETIF_USE_HINTS              0
-#endif				/* DPIP_NETIF_HWADDRHINT || DPIP_VLAN_PCP */
 
-/** Generic data structure used for all dpIP network interfaces.
- *  The following fields should be filled in by the initialization
- *  function for the device driver: hwaddr_len, hwaddr[], mtu, flags */
 struct netif {
-#if !DPIP_SINGLE_NETIF
-  /** pointer to next in linked list */
 	struct netif *next;
-#endif
 
-  /** IP address configuration in network byte order */
+	/* IPv4 configuration (netif_set_addr()), network byte order */
 	ip_addr_t ip_addr;
 	ip_addr_t netmask;
 	ip_addr_t gw;
 
-  /** Array of IPv6 addresses for this netif. */
+	/* IPv6 addresses, their states (IP6_ADDR_TENTATIVE, ..._VALID, see
+	   ip6_addr.h) and remaining lifetimes in seconds; a valid lifetime of
+	   IP6_ADDR_LIFE_STATIC (0) marks a static address */
 	ip_addr_t ip6_addr[DPIP_IPV6_NUM_ADDRESSES];
-  /** The state of each IPv6 address (Tentative, Preferred, etc).
-   * @see ip6_addr.h */
 	u8_t ip6_addr_state[DPIP_IPV6_NUM_ADDRESSES];
-#if DPIP_IPV6_ADDRESS_LIFETIMES
-  /** Remaining valid and preferred lifetime of each IPv6 address, in seconds.
-   * For valid lifetimes, the special value of IP6_ADDR_LIFE_STATIC (0)
-   * indicates the address is static and has no lifetimes. */
 	u32_t ip6_addr_valid_life[DPIP_IPV6_NUM_ADDRESSES];
 	u32_t ip6_addr_pref_life[DPIP_IPV6_NUM_ADDRESSES];
-#endif				/* DPIP_IPV6_ADDRESS_LIFETIMES */
 
-  /** This function is called by the IP module when it wants
-   *  to send a packet on the interface. This function typically
-   *  first resolves the hardware address, then sends the packet.
-   *  For ethernet physical layer, this is usually etharp_output() */
 	netif_output_fn output;
-  /** This function is called by ethernet_output() when it wants
-   *  to send a packet on the interface. This function outputs
-   *  the pbuf as-is on the link medium. */
 	netif_linkoutput_fn linkoutput;
-  /** This function is called by the IPv6 module when it wants
-   *  to send a packet on the interface. This function typically
-   *  first resolves the hardware address, then sends the packet.
-   *  For ethernet physical layer, this is usually ethip6_output() */
 	netif_output_ip6_fn output_ip6;
 
-#if DPIP_NETIF_STATUS_CALLBACK
-  /** This function is called when the netif state is set to up or down
-   */
+	/* the application's: up/down, link up/down, and netif_remove() */
 	netif_status_callback_fn status_callback;
-#endif				/* DPIP_NETIF_STATUS_CALLBACK */
-#if DPIP_NETIF_LINK_CALLBACK
-  /** This function is called when the netif link is set to up or down
-   */
 	netif_status_callback_fn link_callback;
-#endif				/* DPIP_NETIF_LINK_CALLBACK */
-#if DPIP_NETIF_REMOVE_CALLBACK
-  /** This function is called when the netif has been removed */
 	netif_status_callback_fn remove_callback;
-#endif				/* DPIP_NETIF_REMOVE_CALLBACK */
-  /** This field can be set by the device driver and could point
-   *  to state information for the device. */
-	void *state;
-#ifdef netif_get_client_data
-	void *client_data[DPIP_NETIF_CLIENT_DATA_INDEX_MAX +
-			  DPIP_NUM_NETIF_CLIENT_DATA];
-#endif
-#if DPIP_NETIF_HOSTNAME
-	/* the hostname for this netif, NULL is a valid value */
-	const char *hostname;
-#endif				/* DPIP_NETIF_HOSTNAME */
-#if DPIP_CHECKSUM_CTRL_PER_NETIF
-	u16_t chksum_flags;
-#endif				/* DPIP_CHECKSUM_CTRL_PER_NETIF */
-  /** maximum transfer unit (in bytes) */
+	/* the driver's: set by its init, called by netif_remove() last */
+	netif_status_callback_fn deinit;
+	void *state;		/* the driver's */
+	u16_t chksum_flags;	/* NETIF_CHECKSUM_* */
 	u16_t mtu;
-#if DPIP_ND6_ALLOW_RA_UPDATES
-  /** maximum transfer unit (in bytes), updated by RA */
-	u16_t mtu6;
-#endif				/* DPIP_ND6_ALLOW_RA_UPDATES */
-  /** link level hardware address of this interface */
+	u16_t mtu6;		/* mtu, or less when a router advertises it */
 	u8_t hwaddr[NETIF_MAX_HWADDR_LEN];
-  /** number of bytes used in hwaddr */
 	u8_t hwaddr_len;
-  /** flags (@see @ref netif_flags) */
-	u8_t flags;
-  /** descriptive abbreviation */
+	u8_t flags;		/* NETIF_FLAG_* */
 	char name[2];
-  /** number of this interface. Used for @ref if_api and @ref netifapi_netif,
-   * as well as for IPv6 zones */
+	/* 0..254; the interface index (netif_get_index()) is num + 1 and
+	   doubles as the IPv6 zone */
 	u8_t num;
-#if DPIP_IPV6_AUTOCONFIG
-  /** is this netif enabled for IPv6 autoconfiguration */
-	u8_t ip6_autoconfig_enabled;
-#endif				/* DPIP_IPV6_AUTOCONFIG */
-#if DPIP_IPV6_SEND_ROUTER_SOLICIT
-  /** Number of Router Solicitation messages that remain to be sent. */
-	u8_t rs_count;
-#endif				/* DPIP_IPV6_SEND_ROUTER_SOLICIT */
-#if MIB2_STATS
-  /** link type (from "snmp_ifType" enum from snmp_mib2.h) */
-	u8_t link_type;
-  /** (estimate) link speed */
-	u32_t link_speed;
-  /** timestamp at last change made (up/down) */
-	u32_t ts;
-  /** counters */
-	struct stats_mib2_netif_ctrs mib2_counters;
-#endif				/* MIB2_STATS */
-#if DPIP_NETIF_USE_HINTS
+	u8_t ip6_autoconfig_enabled;	/* SLAAC from router advertisements */
+	u8_t rs_count;		/* router solicitations still to send */
 	struct netif_hint *hints;
-#endif				/* DPIP_NETIF_USE_HINTS */
 };
 
-#if DPIP_CHECKSUM_CTRL_PER_NETIF
 #define NETIF_SET_CHECKSUM_CTRL(netif, chksumflags) do { \
   (netif)->chksum_flags = chksumflags; } while(0)
 #define NETIF_CHECKSUM_ENABLED(netif, chksumflag) (((netif) == NULL) || (((netif)->chksum_flags & (chksumflag)) != 0))
 #define IF__NETIF_CHECKSUM_ENABLED(netif, chksumflag) if NETIF_CHECKSUM_ENABLED(netif, chksumflag)
-#else				/* DPIP_CHECKSUM_CTRL_PER_NETIF */
-#define NETIF_CHECKSUM_ENABLED(netif, chksumflag) 0
-#define NETIF_SET_CHECKSUM_CTRL(netif, chksumflags)
-#define IF__NETIF_CHECKSUM_ENABLED(netif, chksumflag)
-#endif				/* DPIP_CHECKSUM_CTRL_PER_NETIF */
 
-#if DPIP_SINGLE_NETIF
-#define NETIF_FOREACH(netif) if (((netif) = netif_default) != NULL)
-#else				/* DPIP_SINGLE_NETIF */
-/** The list of network interfaces. */
-extern struct netif *netif_list;
+/* This instance's interfaces, and the one routes fall back to */
+extern __thread struct netif *netif_list;
 #define NETIF_FOREACH(netif) for ((netif) = netif_list; (netif) != NULL; (netif) = (netif)->next)
-#endif				/* DPIP_SINGLE_NETIF */
-/** The default network interface. */
-extern struct netif *netif_default;
+extern __thread struct netif *netif_default;
 
-void netif_init(void);
-
+/* netif_add() without IPv4 addresses; netif_set_addr() sets them later. */
 struct netif *netif_add_noaddr(struct netif *netif, void *state,
-			       netif_init_fn init, netif_input_fn input);
+			       netif_init_fn init);
 
 struct netif *netif_add(struct netif *netif,
 			const ip4_addr_t * ipaddr, const ip4_addr_t * netmask,
@@ -349,17 +164,11 @@ void netif_set_addr(struct netif *netif, const ip4_addr_t * ipaddr,
 		    const ip4_addr_t * netmask, const ip4_addr_t * gw);
 void netif_remove(struct netif *netif);
 
-/* Returns a network interface given its name. The name is of the form
-   "et0", where the first two letters are the "name" field in the
-   netif structure, and the digit is in the num field in the same
-   structure. */
+/* The netif named name[0] name[1] num, as in "ed0"; NULL if none. */
 struct netif *netif_find(const char *name);
 
 void netif_set_default(struct netif *netif);
 
-void netif_set_ipaddr(struct netif *netif, const ip4_addr_t * ipaddr);
-void netif_set_netmask(struct netif *netif, const ip4_addr_t * netmask);
-void netif_set_gw(struct netif *netif, const ip4_addr_t * gw);
 /** @ingroup netif_ip4 */
 #define netif_ip4_addr(netif)    ((const ip4_addr_t*)ip_2_ip4(&((netif)->ip_addr)))
 /** @ingroup netif_ip4 */
@@ -384,31 +193,19 @@ void netif_set_down(struct netif *netif);
  */
 #define netif_is_up(netif) (((netif)->flags & NETIF_FLAG_UP) ? (u8_t)1 : (u8_t)0)
 
-#if DPIP_NETIF_STATUS_CALLBACK
 void netif_set_status_callback(struct netif *netif,
 			       netif_status_callback_fn status_callback);
-#endif				/* DPIP_NETIF_STATUS_CALLBACK */
-#if DPIP_NETIF_REMOVE_CALLBACK
 void netif_set_remove_callback(struct netif *netif,
 			       netif_status_callback_fn remove_callback);
-#endif				/* DPIP_NETIF_REMOVE_CALLBACK */
 
 void netif_set_link_up(struct netif *netif);
 void netif_set_link_down(struct netif *netif);
 /** Ask if a link is up */
 #define netif_is_link_up(netif) (((netif)->flags & NETIF_FLAG_LINK_UP) ? (u8_t)1 : (u8_t)0)
 
-#if DPIP_NETIF_LINK_CALLBACK
 void netif_set_link_callback(struct netif *netif,
 			     netif_status_callback_fn link_callback);
-#endif				/* DPIP_NETIF_LINK_CALLBACK */
 
-#if DPIP_NETIF_HOSTNAME
-/** @ingroup netif */
-#define netif_set_hostname(netif, name) do { if((netif) != NULL) { (netif)->hostname = name; }}while(0)
-/** @ingroup netif */
-#define netif_get_hostname(netif) (((netif) != NULL) ? ((netif)->hostname) : NULL)
-#endif				/* DPIP_NETIF_HOSTNAME */
 
 err_t netif_input(struct rte_mbuf *p, struct netif *inp);
 
@@ -416,10 +213,6 @@ err_t netif_input(struct rte_mbuf *p, struct netif *inp);
 #define netif_ip_addr6(netif, i)  ((const ip_addr_t*)(&((netif)->ip6_addr[i])))
 /** @ingroup netif_ip6 */
 #define netif_ip6_addr(netif, i)  ((const ip6_addr_t*)ip_2_ip6(&((netif)->ip6_addr[i])))
-void netif_ip6_addr_set(struct netif *netif, s8_t addr_idx,
-			const ip6_addr_t * addr6);
-void netif_ip6_addr_set_parts(struct netif *netif, s8_t addr_idx, u32_t i0,
-			      u32_t i1, u32_t i2, u32_t i3);
 #define netif_ip6_addr_state(netif, i)  ((netif)->ip6_addr_state[i])
 void netif_ip6_addr_set_state(struct netif *netif, s8_t addr_idx, u8_t state);
 s8_t netif_get_ip6_addr_match(struct netif *netif, const ip6_addr_t * ip6addr);
@@ -428,7 +221,6 @@ void netif_create_ip6_linklocal_address(struct netif *netif,
 err_t netif_add_ip6_address(struct netif *netif, const ip6_addr_t * ip6addr,
 			    s8_t * chosen_idx);
 #define netif_set_ip6_autoconfig_enabled(netif, action) do { if(netif) { (netif)->ip6_autoconfig_enabled = (action); }}while(0)
-#if DPIP_IPV6_ADDRESS_LIFETIMES
 #define netif_ip6_addr_valid_life(netif, i)  \
     (((netif) != NULL) ? ((netif)->ip6_addr_valid_life[i]) : IP6_ADDR_LIFE_STATIC)
 #define netif_ip6_addr_set_valid_life(netif, i, secs) \
@@ -439,135 +231,16 @@ err_t netif_add_ip6_address(struct netif *netif, const ip6_addr_t * ip6addr,
     do { if (netif != NULL) { (netif)->ip6_addr_pref_life[i] = (secs); }} while (0)
 #define netif_ip6_addr_isstatic(netif, i)  \
     (netif_ip6_addr_valid_life((netif), (i)) == IP6_ADDR_LIFE_STATIC)
-#else				/* !DPIP_IPV6_ADDRESS_LIFETIMES */
-#define netif_ip6_addr_isstatic(netif, i)  (1)	/* all addresses are static */
-#endif				/* !DPIP_IPV6_ADDRESS_LIFETIMES */
-#if DPIP_ND6_ALLOW_RA_UPDATES
 #define netif_mtu6(netif) ((netif)->mtu6)
-#else				/* DPIP_ND6_ALLOW_RA_UPDATES */
-#define netif_mtu6(netif) ((netif)->mtu)
-#endif				/* DPIP_ND6_ALLOW_RA_UPDATES */
 
-#if DPIP_NETIF_USE_HINTS
 #define NETIF_SET_HINTS(netif, netifhint)  (netif)->hints = (netifhint)
 #define NETIF_RESET_HINTS(netif)      (netif)->hints = NULL
-#else				/* DPIP_NETIF_USE_HINTS */
-#define NETIF_SET_HINTS(netif, netifhint)
-#define NETIF_RESET_HINTS(netif)
-#endif				/* DPIP_NETIF_USE_HINTS */
 
-u8_t netif_name_to_index(const char *name);
-char *netif_index_to_name(u8_t idx, char *name);
 struct netif *netif_get_by_index(u8_t idx);
 
 /* Interface indexes always start at 1 per RFC 3493, section 4, num starts at 0 (internal index is 0..254)*/
 #define netif_get_index(netif)      ((u8_t)((netif)->num) + 1)
 #define NETIF_NO_INDEX              (0)
-
-/**
- * @ingroup netif
- * Extended netif status callback (NSC) reasons flags.
- * May be extended in the future!
- */
-typedef u16_t netif_nsc_reason_t;
-
-/* used for initialization only */
-#define DPIP_NSC_NONE                     0x0000
-/** netif was added. arg: NULL. Called AFTER netif was added. */
-#define DPIP_NSC_NETIF_ADDED              0x0001
-/** netif was removed. arg: NULL. Called BEFORE netif is removed. */
-#define DPIP_NSC_NETIF_REMOVED            0x0002
-/** link changed */
-#define DPIP_NSC_LINK_CHANGED             0x0004
-/** netif administrative status changed.<br>
-  * up is called AFTER netif is set up.<br>
-  * down is called BEFORE the netif is actually set down. */
-#define DPIP_NSC_STATUS_CHANGED           0x0008
-/** IPv4 address has changed */
-#define DPIP_NSC_IPV4_ADDRESS_CHANGED     0x0010
-/** IPv4 gateway has changed */
-#define DPIP_NSC_IPV4_GATEWAY_CHANGED     0x0020
-/** IPv4 netmask has changed */
-#define DPIP_NSC_IPV4_NETMASK_CHANGED     0x0040
-/** called AFTER IPv4 address/gateway/netmask changes have been applied */
-#define DPIP_NSC_IPV4_SETTINGS_CHANGED    0x0080
-/** IPv6 address was added */
-#define DPIP_NSC_IPV6_SET                 0x0100
-/** IPv6 address state has changed */
-#define DPIP_NSC_IPV6_ADDR_STATE_CHANGED  0x0200
-/** IPv4 settings: valid address set, application may start to communicate */
-#define DPIP_NSC_IPV4_ADDR_VALID          0x0400
-
-/** @ingroup netif
- * Argument supplied to netif_ext_callback_fn.
- */
-typedef union {
-  /** Args to DPIP_NSC_LINK_CHANGED callback */
-	struct link_changed_s {
-    /** 1: up; 0: down */
-		u8_t state;
-	} link_changed;
-  /** Args to DPIP_NSC_STATUS_CHANGED callback */
-	struct status_changed_s {
-    /** 1: up; 0: down */
-		u8_t state;
-	} status_changed;
-  /** Args to DPIP_NSC_IPV4_ADDRESS_CHANGED|DPIP_NSC_IPV4_GATEWAY_CHANGED|DPIP_NSC_IPV4_NETMASK_CHANGED|DPIP_NSC_IPV4_SETTINGS_CHANGED callback */
-	struct ipv4_changed_s {
-    /** Old IPv4 address */
-		const ip_addr_t *old_address;
-		const ip_addr_t *old_netmask;
-		const ip_addr_t *old_gw;
-	} ipv4_changed;
-  /** Args to DPIP_NSC_IPV6_SET callback */
-	struct ipv6_set_s {
-    /** Index of changed IPv6 address */
-		s8_t addr_index;
-    /** Old IPv6 address */
-		const ip_addr_t *old_address;
-	} ipv6_set;
-  /** Args to DPIP_NSC_IPV6_ADDR_STATE_CHANGED callback */
-	struct ipv6_addr_state_changed_s {
-    /** Index of affected IPv6 address */
-		s8_t addr_index;
-    /** Old IPv6 address state */
-		u8_t old_state;
-    /** Affected IPv6 address */
-		const ip_addr_t *address;
-	} ipv6_addr_state_changed;
-} netif_ext_callback_args_t;
-
-/**
- * @ingroup netif
- * Function used for extended netif status callbacks
- * Note: When parsing reason argument, keep in mind that more reasons may be added in the future!
- * @param netif netif that is affected by change
- * @param reason change reason
- * @param args depends on reason, see reason description
- */
-typedef void (*netif_ext_callback_fn)(struct netif * netif,
-				      netif_nsc_reason_t reason,
-				      const netif_ext_callback_args_t * args);
-
-#if DPIP_NETIF_EXT_STATUS_CALLBACK
-struct netif_ext_callback;
-typedef struct netif_ext_callback {
-	netif_ext_callback_fn callback_fn;
-	struct netif_ext_callback *next;
-} netif_ext_callback_t;
-
-#define NETIF_DECLARE_EXT_CALLBACK(name) static netif_ext_callback_t name;
-void netif_add_ext_callback(netif_ext_callback_t * callback,
-			    netif_ext_callback_fn fn);
-void netif_remove_ext_callback(netif_ext_callback_t * callback);
-void netif_invoke_ext_callback(struct netif *netif, netif_nsc_reason_t reason,
-			       const netif_ext_callback_args_t * args);
-#else
-#define NETIF_DECLARE_EXT_CALLBACK(name)
-#define netif_add_ext_callback(callback, fn)
-#define netif_remove_ext_callback(callback)
-#define netif_invoke_ext_callback(netif, reason, args)
-#endif
 
 #ifdef __cplusplus
 }

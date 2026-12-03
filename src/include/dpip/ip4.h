@@ -39,7 +39,6 @@
 
 #include "dpip/opt.h"
 
-#include "dpip/def.h"
 #include "dpip/pbuf.h"
 #include "dpip/ip4_addr.h"
 #include "dpip/err.h"
@@ -50,47 +49,19 @@
 extern "C" {
 #endif
 
-#ifdef DPIP_HOOK_IP4_ROUTE_SRC
-#define DPIP_IPV4_SRC_ROUTING   1
-#else
-#define DPIP_IPV4_SRC_ROUTING   0
-#endif
-
-#define ip_init()		/* Compatibility define, no init needed. */
 struct netif *ip4_route(const ip4_addr_t * dest);
-#if DPIP_IPV4_SRC_ROUTING
-struct netif *ip4_route_src(const ip4_addr_t * src, const ip4_addr_t * dest);
-#else				/* DPIP_IPV4_SRC_ROUTING */
-#define ip4_route_src(src, dest) ip4_route(dest)
-#endif				/* DPIP_IPV4_SRC_ROUTING */
+int ip4_addr_isbroadcast_any(const ip4_addr_t * a);
 err_t ip4_input(struct rte_mbuf *p, struct netif *inp);
-err_t ip4_output(struct rte_mbuf *p, const ip4_addr_t * src,
-		 const ip4_addr_t * dest, u8_t ttl, u8_t tos, u8_t proto);
 err_t ip4_output_if(struct rte_mbuf *p, const ip4_addr_t * src,
 		    const ip4_addr_t * dest, u8_t ttl, u8_t tos, u8_t proto,
 		    struct netif *netif);
 err_t ip4_output_if_src(struct rte_mbuf *p, const ip4_addr_t * src,
 			const ip4_addr_t * dest, u8_t ttl, u8_t tos, u8_t proto,
 			struct netif *netif);
-#if DPIP_NETIF_USE_HINTS
-err_t ip4_output_hinted(struct rte_mbuf *p, const ip4_addr_t * src,
-			const ip4_addr_t * dest, u8_t ttl, u8_t tos, u8_t proto,
-			struct netif_hint *netif_hint);
-#endif				/* DPIP_NETIF_USE_HINTS */
-
-#if DPIP_MULTICAST_TX_OPTIONS
-void ip4_set_default_multicast_netif(struct netif *default_multicast_netif);
-#endif				/* DPIP_MULTICAST_TX_OPTIONS */
 
 #define ip4_netif_get_local_ip(netif) (((netif) != NULL) ? netif_ip_addr4(netif) : NULL)
-
-#if IP_DEBUG
-void ip4_debug_print(struct rte_mbuf *p);
-#else
-#define ip4_debug_print(p)
-#endif				/* IP_DEBUG */
 
 #ifdef __cplusplus
 }
 #endif
-#endif				/* DPIP_HDR_IP_H */
+#endif				/* DPIP_HDR_IP4_H */

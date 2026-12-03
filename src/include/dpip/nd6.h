@@ -58,25 +58,21 @@ extern "C" {
 #define ND6_TMR_INTERVAL 1000
 
 /** Router solicitations are sent in 4 second intervals (see RFC 4861, ch. 6.3.7) */
-#ifndef ND6_RTR_SOLICITATION_INTERVAL
 #define ND6_RTR_SOLICITATION_INTERVAL  4000
-#endif
 
 struct rte_mbuf;
 struct netif;
 
+/* What RAs taught the instance before, forgotten; called by dpip_init(). */
+void nd6_init(void);
 void nd6_tmr(void);
 void nd6_input(struct rte_mbuf *p, struct ip_data *ip_data_p,
 	       struct netif *inp);
-void nd6_clear_destination_cache(void);
 struct netif *nd6_find_route(const ip6_addr_t * ip6addr);
-err_t nd6_get_next_hop_addr_or_queue(struct netif *netif, struct rte_mbuf *q,
-				     const ip6_addr_t * ip6addr,
-				     const u8_t ** hwaddrp);
+err_t ethip6_output(struct netif *netif, struct rte_mbuf *q,
+		    const ip6_addr_t * ip6addr);
 u16_t nd6_get_destination_mtu(const ip6_addr_t * ip6addr, struct netif *netif);
-#if DPIP_ND6_TCP_REACHABILITY_HINTS
 void nd6_reachability_hint(const ip6_addr_t * ip6addr);
-#endif				/* DPIP_ND6_TCP_REACHABILITY_HINTS */
 void nd6_cleanup_netif(struct netif *netif);
 void nd6_restart_netif(struct netif *netif);
 

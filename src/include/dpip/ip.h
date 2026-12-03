@@ -39,7 +39,6 @@
 
 #include "dpip/opt.h"
 
-#include "dpip/def.h"
 #include "dpip/pbuf.h"
 #include "dpip/ip_addr.h"
 #include "dpip/err.h"
@@ -52,22 +51,17 @@
 extern "C" {
 #endif
 
-/* This is passed as the destination address to ip_output_if (not
-   to ip_output), meaning that an IP header already is constructed
-   in the pbuf. This is used when TCP retransmits. */
+/* Passed as the destination to ip_output_if(): the IP
+   header is already in the mbuf (ICMP replies built in place). */
 #define DPIP_IP_HDRINCL  NULL
 
-/** pbufs passed to IP must have a ref-count of 1 as their payload pointer
-    gets altered as the packet is passed down the stack */
-#ifndef DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX
-#define DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p) DPIP_ASSERT("p->ref == 1", rte_mbuf_refcnt_read(p) == 1)
-#endif
-
-#if DPIP_NETIF_USE_HINTS
-#define IP_PCB_NETIFHINT ;struct netif_hint netif_hints
-#else				/* DPIP_NETIF_USE_HINTS */
-#define IP_PCB_NETIFHINT
-#endif				/* DPIP_NETIF_USE_HINTS */
+/* Headers are prepended into p in place: refused while somebody else (a
+   driver still transmitting an earlier send of it) holds p, or while p is
+   a clone sharing another mbuf's buffer. */
+#define DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p) do { \
+	if (rte_mbuf_refcnt_read(p) != 1 || RTE_MBUF_CLONED(p)) \
+		return ERR_VAL; \
+} while (0)
 
 /** This is the common part of all PCB types. It needs to be at the
    beginning of a PCB type definition. It is located here so that
@@ -84,37 +78,18 @@ extern "C" {
   /* Type Of Service */                    \
   u8_t tos;                                \
   /* Time To Live */                       \
-  u8_t ttl                                 \
+  u8_t ttl;                                \
   /* link layer address resolution hint */ \
-  IP_PCB_NETIFHINT
+  struct netif_hint netif_hints
 
-struct ip_pcb {
-	/* Common members of all PCB types */
-	IP_PCB;
-};
-
-#if DPIP_VLAN_PCP
-#define pcb_has_tci(pcb) ((pcb)->netif_hints.tci >= 0)
-#define pcb_tci_get(pcb) ((pcb)->netif_hints.tci)
-#define pcb_tci_clear(pcb) do { (pcb)->netif_hints.tci = -1; } while(0)
-#define pcb_tci_set(pcb, tci_val) do { (pcb)->netif_hints.tci = (tci_val) & 0xffff; } while(0)
-#define pcb_tci_set_pcp_dei_vid(pcb, pcp, dei, vid) pcb_tci_set(pcb, (((pcp) & 7) << 13) | (((dei) & 1) << 12) | ((vid) & 0xFFF))
-#define pcb_tci_init(pcb) pcb_tci_clear(pcb)
-#else
-#define pcb_tci_init(pcb)
-#endif
-
-/*
- * Option flags per-socket. These are the same like SO_XXX in sockets.h
- */
+/* pcb options (ip_set_option()); the values of BSD's SO_* */
 #define SOF_REUSEADDR     0x04U	/* allow local address reuse */
 #define SOF_KEEPALIVE     0x08U	/* keep connections alive */
-#define SOF_BROADCAST     0x20U	/* permit to send and to receive broadcast messages (see IP_SOF_BROADCAST option) */
 
 /* These flags are inherited (e.g. from a listen-pcb to a connection-pcb): */
 #define SOF_INHERITED   (SOF_REUSEADDR|SOF_KEEPALIVE)
 
-/** Global variables of this module, kept in a struct for efficient access using base+index. */
+/** Input state of the packet being processed (on ip4_input/ip6_input's stack). */
 struct ip_data {
   /** The interface that accepted the packet for the current callback invocation. */
 	struct netif *current_netif;
@@ -124,16 +99,18 @@ struct ip_data {
 	struct dpip_ip6_hdr *current_ip6_header;
   /** Total header length of current_ip4/6_header (i.e. after this, the UDP/TCP header starts) */
 	u16_t current_ip_header_tot_len;
+  /** The IPv6 packet came with a Fragment header: alone behind it, or reassembled */
+	u8_t current_ip6_fragmented;
   /** Source IP address of current_header */
 	ip_addr_t current_iphdr_src;
   /** Destination IP address of current_header */
 	ip_addr_t current_iphdr_dest;
 };
 
-/** Get the interface that accepted the current packet.
- * This may or may not be the receiving netif, depending on your netif/network setup.
- * This function must only be called from a receive callback (udp_recv,
- * raw_recv, tcp_accept). It will return NULL otherwise. */
+/* Accessors of the packet being delivered: ipd is ip_current_input(),
+   non-NULL only inside a receive callback. */
+/** The interface that accepted the current packet (weak host model: not
+ * necessarily the one it arrived on). */
 #define ip_current_netif(ipd)      ((ipd)->current_netif)
 /** Total header length of ip(6)_current_header() (i.e. after this, the UDP/TCP header starts) */
 #define ip_current_header_tot_len(ipd) ((ipd)->current_ip_header_tot_len)
@@ -142,13 +119,9 @@ struct ip_data {
 /** Destination IP address of current_header */
 #define ip_current_dest_addr(ipd)  (&(ipd)->current_iphdr_dest)
 
-/** Get the IPv4 header of the current packet.
- * This function must only be called from a receive callback (udp_recv,
- * raw_recv, tcp_accept). It will return NULL otherwise. */
+/** IPv4 header of the current packet (NULL for IPv6) */
 #define ip4_current_header(ipd)    (ipd)->current_ip4_header
-/** Get the IPv6 header of the current packet.
- * This function must only be called from a receive callback (udp_recv,
- * raw_recv, tcp_accept). It will return NULL otherwise. */
+/** IPv6 header of the current packet (NULL for IPv4) */
 #define ip6_current_header(ipd)      ((const struct dpip_ip6_hdr*)((ipd)->current_ip6_header))
 /** Returns TRUE if the current IP input packet is IPv6, FALSE if it is IPv4 */
 #define ip_current_is_v6(ipd)        (ip6_current_header(ipd) != NULL)
@@ -156,24 +129,11 @@ struct ip_data {
 #define ip6_current_src_addr(ipd)    (ip_2_ip6(&(ipd)->current_iphdr_src))
 /** Destination IPv6 address of current_header */
 #define ip6_current_dest_addr(ipd)   (ip_2_ip6(&(ipd)->current_iphdr_dest))
-/** Get the transport layer protocol */
-#define ip_current_header_proto(ipd) (ip_current_is_v6(ipd) ? \
-                                   IP6H_NEXTH(ip6_current_header(ipd)) :\
-                                   IPH_PROTO(ip4_current_header(ipd)))
-/** Get the transport layer header */
-#define ip_next_header_ptr(ipd)     ((const void*)((ip_current_is_v6(ipd) ? \
-  (const u8_t*)ip6_current_header(ipd) : (const u8_t*)ip4_current_header(ipd)) \
-                                       + ip_current_header_tot_len(ipd)))
 
 /** Source IP4 address of current_header */
 #define ip4_current_src_addr(ipd)     (ip_2_ip4(&(ipd)->current_iphdr_src))
 /** Destination IP4 address of current_header */
 #define ip4_current_dest_addr(ipd)    (ip_2_ip4(&(ipd)->current_iphdr_dest))
-
-/** Union source address of current_header */
-//#define ip_current_src_addr()    (&ip_data.current_iphdr_src)
-/** Union destination address of current_header */
-//#define ip_current_dest_addr()   (&ip_data.current_iphdr_dest)
 
 /** Gets an IP pcb option (SOF_* flags) */
 #define ip_get_option(pcb, opt)   ((pcb)->so_options & (opt))
@@ -182,14 +142,6 @@ struct ip_data {
 /** Resets an IP pcb option (SOF_* flags) */
 #define ip_reset_option(pcb, opt) ((pcb)->so_options = (u8_t)((pcb)->so_options & ~(opt)))
 
-/**
- * @ingroup ip
- * Output IP packet, netif is selected by source address
- */
-#define ip_output(p, src, dest, ttl, tos, proto) \
-        (IP_IS_V6(dest) ? \
-        ip6_output(p, ip_2_ip6(src), ip_2_ip6(dest), ttl, tos, proto) : \
-        ip4_output(p, ip_2_ip4(src), ip_2_ip4(dest), ttl, tos, proto))
 /**
  * @ingroup ip
  * Output IP packet to specified interface
@@ -211,11 +163,6 @@ struct ip_data {
         (IP_IS_V6(dest) ? \
         ip6_output_if(p, ip_2_ip6(src), DPIP_IP_HDRINCL, 0, 0, 0, netif) : \
         ip4_output_if(p, ip_2_ip4(src), DPIP_IP_HDRINCL, 0, 0, 0, netif))
-/** Output IP packet with netif_hint */
-#define ip_output_hinted(p, src, dest, ttl, tos, proto, netif_hint) \
-        (IP_IS_V6(dest) ? \
-        ip6_output_hinted(p, ip_2_ip6(src), ip_2_ip6(dest), ttl, tos, proto, netif_hint) : \
-        ip4_output_hinted(p, ip_2_ip4(src), ip_2_ip4(dest), ttl, tos, proto, netif_hint))
 /**
  * @ingroup ip
  * Get netif for address combination. See \ref ip6_route and \ref ip4_route
@@ -223,7 +170,7 @@ struct ip_data {
 #define ip_route(src, dest) \
         (IP_IS_V6(dest) ? \
         ip6_route(ip_2_ip6(src), ip_2_ip6(dest)) : \
-        ip4_route_src(ip_2_ip4(src), ip_2_ip4(dest)))
+        ip4_route(ip_2_ip4(dest)))
 /**
  * @ingroup ip
  * Get netif for IP.
@@ -231,14 +178,44 @@ struct ip_data {
 #define ip_netif_get_local_ip(netif, dest) (IP_IS_V6(dest) ? \
         ip6_netif_get_local_ip(netif, ip_2_ip6(dest)) : \
         ip4_netif_get_local_ip(netif))
-#define ip_debug_print(is_ipv6, p) ((is_ipv6) ? ip6_debug_print(p) : ip4_debug_print(p))
 
 err_t ip_input(struct rte_mbuf *p, struct netif *inp);
 
-#define ip_route_get_local_ip(src, dest, netif, ipaddr) do { \
-  (netif) = ip_route(src, dest); \
-  (ipaddr) = ip_netif_get_local_ip(netif, dest); \
-}while(0)
+/* The settings below back to their defaults; called by dpip_init(). */
+void ip_init(void);
+
+/* The packet being delivered: valid inside a receive callback
+   (udp_recv), NULL elsewhere.  Gives a wildcard-bound
+   pcb the address a datagram was sent to (RFC 1122 4.1.3.5):
+   ip_current_dest_addr(ip_current_input()). */
+const struct ip_data *ip_current_input(void);
+void ip_set_current_input(const struct ip_data *ipd);	/* internal */
+
+/* May another ICMP/ICMPv6 error message be originated now?  Token bucket
+   of ICMP_ERROR_RATE per second; ip_icmp_error_rate_set() changes the
+   rate (0: no limit) and refills the bucket. */
+int ip_icmp_error_allowed(void);
+void ip_icmp_error_rate_set(unsigned per_second);
+
+/* An ICMP/ICMPv6 error arrived about a datagram we sent (its addresses,
+   ports and TCP sequence number quoted); hand it to the transport (RFC 1122
+   4.1.3.3, 4.2.3.9).  hard: a destination unreachable that is not transient. */
+void ip_icmp_unreach(const ip_addr_t *local, u16_t local_port,
+		     const ip_addr_t *remote, u16_t remote_port, u8_t proto,
+		     u32_t seq, int hard);
+
+/* Checksum offload on output.  A transport whose netif leaves its checksum
+   to the device (NETIF_CHECKSUM_GEN_TCP/UDP clear) marks the mbuf instead
+   of summing: ip_tx_cksum_l4() sets RTE_MBUF_F_TX_TCP/UDP_CKSUM and l4_len,
+   or clears them when it sums itself.  The IP layer, header in place (p's
+   data at it, hlen bytes), then calls ip_tx_cksum_prepare(): the IPv4
+   header checksum is left to the device the same way (GEN_IP clear), a
+   marked transport gets the pseudo-header sum the device starts from --
+   or, when the packet is about to be fragmented, which no device sums
+   across, its whole checksum in software. */
+void ip_tx_cksum_l4(struct netif *netif, struct rte_mbuf *p, u8_t proto, u16_t l4_len);
+void ip_tx_cksum_prepare(struct netif *netif, struct rte_mbuf *p, u16_t hlen,
+			 int v6, int fragmenting);
 
 #ifdef __cplusplus
 }

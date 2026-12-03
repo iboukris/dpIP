@@ -1,70 +1,73 @@
-#include "dpip/opt.h"
-#include "dpip/config.h"
-
-#include "dpip/memp.h"
-#include "dpip/sys.h"
-
-#include <string.h>
-#include <rte_mbuf.h>
-#include <rte_errno.h>
-
-struct rte_mempool *memp_pool[MEMP_MAX];
-
-/**
- * Initializes dpIP built-in pools.
- * Related functions: memp_malloc, memp_free
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2025 Isaac Boukris
  */
 
-void memp_init(void)
-{
-	u16_t i;
+#include "dpip/opt.h"
+#include "dpip/memp.h"
+#include "dpip/init.h"
 
-	/* for every pool: */
-	for (i = 0; i < MEMP_MAX; i++) {
-		memp_pool[i] = rte_mempool_create(dpip_global_cfg.memp[i].name,
-						  dpip_global_cfg.memp[i].num,
-						  dpip_global_cfg.memp[i].size,
-						  dpip_global_cfg.memp[i].
-						  cache_size, 0, NULL, NULL,
-						  NULL, NULL, SOCKET_ID_ANY, 0);
-		if (memp_pool[i] == NULL) {
-			// TODO: free cteated pools?
-			rte_exit(EXIT_FAILURE,
-				 "failed to create mpool %d, %s\n", i,
-				 rte_strerror(rte_errno));
-		}
-	}
+#include "dpip/udp.h"
+#include "dpip/etharp.h"
+#include "dpip/priv/nd6_priv.h"
+
+#include <stdlib.h>
+
+static const size_t memp_sizes[MEMP_MAX] = {
+	[MEMP_UDP_PCB]   = sizeof(struct udp_pcb),
+	[MEMP_ARP_QUEUE] = sizeof(struct etharp_q_entry),
+	[MEMP_ND6_QUEUE] = sizeof(struct nd6_q_entry),
+};
+
+static void *malloc_alloc(void *ctx, memp_t type, size_t size)
+{
+	(void)ctx;
+	(void)type;
+	return malloc(size);
 }
 
-/**
- * Get an element from a specific pool.
- *
- * @param type the pool to get an element from
- *
- * @return a pointer to the allocated memory or a NULL pointer on error
- */
+static void malloc_free(void *ctx, memp_t type, void *ptr)
+{
+	(void)ctx;
+	(void)type;
+	free(ptr);
+}
+
+static const struct dpip_allocator malloc_allocator = {
+	.alloc = malloc_alloc,
+	.free = malloc_free,
+};
+
+static __thread struct dpip_allocator allocator;
+static __thread unsigned max_in_use, in_use;
+
+void memp_init(const struct dpip_allocator *a, unsigned max)
+{
+	allocator = a != NULL ? *a : malloc_allocator;
+	max_in_use = max;
+}
+
 void *memp_malloc(memp_t type)
 {
-	void *memp;
+	void *mem;
 
-	DPIP_ASSERT("memp_free: type < MEMP_MAX", type < MEMP_MAX);
-
-	if (rte_mempool_get(memp_pool[type], &memp)) {
-		DPIP_ERROR("memp_malloc: rte_mempool_get failed", 0,
-			   return NULL;
-		    );
-	}
-
-	return memp;
+	if (max_in_use != 0 && in_use >= max_in_use)
+		return NULL;
+	mem = allocator.alloc(allocator.ctx, type, memp_sizes[type]);
+	if (mem != NULL)
+		in_use++;
+	return mem;
 }
 
 void memp_free(memp_t type, void *mem)
 {
-	if (mem == NULL) {
+	if (mem == NULL)
 		return;
-	}
+	DPIP_ASSERT("memp_free: more freed than allocated", in_use > 0);
+	in_use--;
+	allocator.free(allocator.ctx, type, mem);
+}
 
-	DPIP_ASSERT("memp_free: type < MEMP_MAX", type < MEMP_MAX);
-
-	rte_mempool_put(memp_pool[type], mem);
+unsigned dpip_control_blocks_in_use(void)
+{
+	return in_use;
 }

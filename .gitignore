@@ -1,11 +1,19 @@
 *.o
+*.d
 *.so
 *.swp
 *.log
+*.bin
 
-tests/temp
+__pycache__/
+.pytest_cache/
+
+tests/temp*
 
 tags
 
 dpip_app
-
+libdpip.a
+src/unit/unit_tests
+.build-*
+.clang-format

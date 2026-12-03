@@ -1,69 +1,93 @@
-PROGS = dpip_app
+PROG = dpip_app
+LIB  = libdpip.a
 
-CC = gcc
+CC      = gcc
 PKGCONF = pkg-config
+TOP     := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
-CLEANFILES = $(PROGS) *.o *.d
+# BUILD=debug (default): -O0 with ASan/UBSan, and costly invariant checks
+# (DPIP_DEBUG_INVARIANTS).  BUILD=release: -O2, neither; fortify and stack
+# canaries instead.  Switching rebuilds every object (see BUILD_STAMP).
+BUILD ?= debug
+ifeq ($(BUILD),release)
+OPTFLAGS = -O2 -g -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong
+else
+OPTFLAGS = -O0 -g3 -fsanitize=address,undefined -fno-sanitize-recover=all \
+           -DDPIP_DEBUG_INVARIANTS
+endif
 
-CFLAGS = -O0 -g3
-CFLAGS += -Werror -Wall -Wunused-function
-CFLAGS += -Wextra
-CFLAGS += -I.
-
-C_SRCS = examples/main.c examples/http_server.c examples/tcp_echo_server.c examples/tcp_proxy_server.c
-
-C_OBJS = $(C_SRCS:.c=.o)
-
-# for dpdk
+CFLAGS  = $(OPTFLAGS) -Werror -Wall -Wextra -MMD -MP
+CFLAGS += -I$(TOP)src/include
 CFLAGS += $(shell $(PKGCONF) --cflags libdpdk)
-LDFLAGS += $(shell $(PKGCONF) --static --libs libdpdk)
+LDFLAGS = -lpthread -lm -ldl
+LDFLAGS += $(shell $(PKGCONF) --libs libdpdk)
 
+include src/Makefile
 
-# for dpip
-DPIP_DIR = $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-DPIP_SRC_DIR = $(DPIP_DIR)
-CFLAGS += -I$(DPIP_SRC_DIR)/src/include
+# example app
+EXAMPLE_SRCS = example/main.c example/udp_proxy_server.c
+EXAMPLE_OBJS = $(EXAMPLE_SRCS:.c=.o)
 
-DPIP_OBJS = \
-			$(DPIP_SRC_DIR)/src/core/err.o \
-			$(DPIP_SRC_DIR)/src/core/config.o \
-			$(DPIP_SRC_DIR)/src/core/def.o \
-			$(DPIP_SRC_DIR)/src/core/inet_chksum.o \
-			$(DPIP_SRC_DIR)/src/core/init.o \
-			$(DPIP_SRC_DIR)/src/core/ip.o \
-			$(DPIP_SRC_DIR)/src/core/ipv4/etharp.o \
-			$(DPIP_SRC_DIR)/src/core/ipv4/icmp.o \
-			$(DPIP_SRC_DIR)/src/core/ipv4/ip4_addr.o \
-			$(DPIP_SRC_DIR)/src/core/ipv4/ip4.o \
-			$(DPIP_SRC_DIR)/src/core/ipv6/ethip6.o \
-			$(DPIP_SRC_DIR)/src/core/ipv6/icmp6.o \
-			$(DPIP_SRC_DIR)/src/core/ipv6/ip6_addr.o \
-			$(DPIP_SRC_DIR)/src/core/ipv6/ip6.o \
-			$(DPIP_SRC_DIR)/src/core/ipv6/nd6.o   \
-			$(DPIP_SRC_DIR)/src/core/memp.o \
-			$(DPIP_SRC_DIR)/src/core/netif.o \
-			$(DPIP_SRC_DIR)/src/core/pbuf.o \
-			$(DPIP_SRC_DIR)/src/core/stats.o \
-			$(DPIP_SRC_DIR)/src/core/tcp.o \
-			$(DPIP_SRC_DIR)/src/core/tcp_in.o \
-			$(DPIP_SRC_DIR)/src/core/tcp_out.o \
-			$(DPIP_SRC_DIR)/src/core/timeouts.o \
-			$(DPIP_SRC_DIR)/src/core/sys.o \
-			$(DPIP_SRC_DIR)/src/core/ethernet.o \
+# unit test binary
+UNIT_SRCS = $(wildcard src/unit/*.c)
+UNIT_OBJS = $(UNIT_SRCS:.c=.o)
+UNIT_BIN  = src/unit/unit_tests
 
-
-OBJS = $(C_OBJS) $(DPIP_OBJS)
-
-CLEANFILES += $(DPIP_OBJS)
+ALL_OBJS = $(EXAMPLE_OBJS) $(DPIP_CORE_OBJS) $(UNIT_OBJS)
+BUILD_STAMP = .build-$(BUILD)
+CLEANFILES = $(PROG) $(LIB) $(ALL_OBJS) $(ALL_OBJS:.o=.d) $(UNIT_BIN) tags .build-debug .build-release
 
 .PHONY: all
-all: $(PROGS)
+all: $(LIB) $(PROG) $(UNIT_BIN)
 
+# objects of the other build mode must not be linked in (after 'all', so
+# that the default goal stays 'all')
+$(BUILD_STAMP):
+	rm -f .build-debug .build-release $(ALL_OBJS)
+	touch $@
+$(ALL_OBJS): $(BUILD_STAMP)
 
-$(OBJS): $(DPIP_SRC_DIR) #$(DPDK_PKG_CONFIG_FILE)
+# rm first: ar would keep the member of a source dropped from the list
+$(LIB): $(DPIP_CORE_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
 
-$(PROGS): $(OBJS)
+$(PROG): $(EXAMPLE_OBJS) $(LIB)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(UNIT_BIN): $(UNIT_OBJS) $(LIB)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+.PHONY: test
+test: all
+	@mkdir -p $(TOP)/tests/temp
+	$(UNIT_BIN) --no-pci --no-huge --no-shconf -l 0,1 --log-level=dpip:debug \
+		2> $(TOP)/tests/temp/unit-tests.log
+
+# make install BUILD=release [PREFIX=/usr/local] [DESTDIR=]: the library,
+# its headers and a pkg-config file.  Not the default build's library:
+# that one needs the sanitizer runtime at link time.
+PREFIX ?= /usr/local
+VERSION = 0.1.0
+
+.PHONY: install
+install: $(LIB)
+	@[ "$(BUILD)" = release ] || { echo "install: run it with BUILD=release"; exit 1; }
+	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
+	install -m 644 $(LIB) $(DESTDIR)$(PREFIX)/lib/
+	cp -r src/include/dpip $(DESTDIR)$(PREFIX)/include/
+	@printf '%s\n' 'prefix=$(PREFIX)' 'libdir=$${prefix}/lib' \
+		'includedir=$${prefix}/include' '' 'Name: libdpip' \
+		'Description: TCP/IP stack for DPDK' 'Version: $(VERSION)' \
+		'Requires: libdpdk' 'Libs: -L$${libdir} -ldpip -lm' \
+		'Cflags: -I$${includedir}' \
+		> $(DESTDIR)$(PREFIX)/lib/pkgconfig/libdpip.pc
+
+.PHONY: tags
+tags:
+	ctags -R --exclude .git --exclude tests/temp .
 
 clean:
 	-@rm -rf $(CLEANFILES)
+
+-include $(ALL_OBJS:.o=.d)

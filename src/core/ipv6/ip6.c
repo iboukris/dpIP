@@ -41,20 +41,17 @@
 
 #include "dpip/opt.h"
 
-#include "dpip/def.h"
 #include "dpip/netif.h"
 #include "dpip/ip.h"
 #include "dpip/ip6.h"
+#include "dpip/ethernet.h"
 #include "dpip/ip6_addr.h"
 #include "dpip/icmp6.h"
-#include "dpip/priv/tcp_priv.h"
+#include "dpip/udp.h"
 #include "dpip/nd6.h"
 #include "dpip/debug.h"
 #include "dpip/stats.h"
 
-#ifdef DPIP_HOOK_FILENAME
-#include DPIP_HOOK_FILENAME
-#endif
 
 /**
  * Finds the appropriate network interface for a given IPv6 address. It tries to select
@@ -76,10 +73,6 @@
  */
 struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 {
-#if DPIP_SINGLE_NETIF
-	DPIP_UNUSED_ARG(src);
-	DPIP_UNUSED_ARG(dest);
-#else /* DPIP_SINGLE_NETIF */
 	struct netif *netif;
 	s8_t i;
 
@@ -93,14 +86,12 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 		return netif_list;
 	}
 
-#if DPIP_IPV6_SCOPES
 	/* Special processing for zoned destination addresses. This includes link-
 	 * local unicast addresses and interface/link-local multicast addresses. Use
 	 * the zone to find a matching netif. If the address is not zoned, then there
 	 * is technically no "wrong" netif to choose, and we leave routing to other
 	 * rules; in most cases this should be the scoped-source rule below. */
 	if (ip6_addr_has_zone(dest)) {
-		IP6_ADDR_ZONECHECK(dest);
 		/* Find a netif based on the zone. For custom mappings, one zone may map
 		 * to multiple netifs, so find one that can actually send a packet. */
 		NETIF_FOREACH(netif) {
@@ -114,7 +105,7 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 		 * that netif being dropped on output. */
 		return NULL;
 	}
-#endif /* DPIP_IPV6_SCOPES */
+
 
 	/* Special processing for scoped source and destination addresses. If we get
 	 * here, the destination address does not have a zone, so either way we need
@@ -129,15 +120,10 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 	 * determine its zone because that's most likely what the user/application
 	 * wants, regardless of whether the source address is scoped. Finally, some
 	 * of this story also applies if scoping is disabled altogether. */
-#if DPIP_IPV6_SCOPES
 	if (ip6_addr_has_scope(dest, IP6_UNKNOWN) ||
 	    ip6_addr_has_scope(src, IP6_UNICAST) ||
-#else /* DPIP_IPV6_SCOPES */
-	if (ip6_addr_islinklocal(dest) || ip6_addr_ismulticast_iflocal(dest) ||
-	    ip6_addr_ismulticast_linklocal(dest) || ip6_addr_islinklocal(src) ||
-#endif /* DPIP_IPV6_SCOPES */
+
 	    ip6_addr_isloopback(src)) {
-#if DPIP_IPV6_SCOPES
 		if (ip6_addr_has_zone(src)) {
 			/* Find a netif matching the source zone (relatively cheap). */
 			NETIF_FOREACH(netif) {
@@ -148,7 +134,7 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 				}
 			}
 		} else
-#endif /* DPIP_IPV6_SCOPES */
+
 		{
 			/* Find a netif matching the source address (relatively expensive). */
 			NETIF_FOREACH(netif) {
@@ -174,14 +160,6 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 	}
 
 	/* We come here only if neither source nor destination is scoped. */
-	IP6_ADDR_ZONECHECK(src);
-
-#ifdef DPIP_HOOK_IP6_ROUTE
-	netif = DPIP_HOOK_IP6_ROUTE(src, dest);
-	if (netif != NULL) {
-		return netif;
-	}
-#endif
 
 	/* See if the destination subnet matches a configured address. In accordance
 	 * with RFC 5942, dynamically configured addresses do not have an implied
@@ -228,7 +206,6 @@ struct netif *ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
 		}
 	}
 
-#endif /* !DPIP_SINGLE_NETIF */
 
 	/* no matching netif found, use default netif, if up */
 	if ((netif_default == NULL) || !netif_is_up(netif_default)
@@ -336,122 +313,6 @@ const ip_addr_t *ip6_select_source_address(struct netif *netif,
 	return best_addr;	/* may be NULL */
 }
 
-#if DPIP_IPV6_FORWARD
-/**
- * Forwards an IPv6 packet. It finds an appropriate route for the
- * packet, decrements the HL value of the packet, and outputs
- * the packet on the appropriate interface.
- *
- * @param p the packet to forward (p->payload points to IP header)
- * @param iphdr the IPv6 header of the input packet
- * @param inp the netif on which this packet was received
- */
-static void
-ip6_forward(struct rte_mbuf *p, struct ip_data *ip_data_p,
-	    struct dpip_ip6_hdr *iphdr, struct netif *inp)
-{
-	struct netif *netif;
-
-	/* do not forward link-local or loopback addresses */
-	if (ip6_addr_islinklocal(ip6_current_dest_addr(ip_data_p)) ||
-	    ip6_addr_isloopback(ip6_current_dest_addr(ip_data_p))) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_forward: not forwarding link-local address.\n"));
-		IP6_STATS_INC(ip6.rterr);
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-
-	/* Find network interface where to forward this IP packet to. */
-	netif = ip6_route(IP6_ADDR_ANY6, ip6_current_dest_addr(ip_data_p));
-	if (netif == NULL) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_forward: no route for %" X16_F ":%" X16_F ":%"
-			     X16_F ":%" X16_F ":%" X16_F ":%" X16_F ":%" X16_F
-			     ":%" X16_F "\n",
-			     IP6_ADDR_BLOCK1(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK2(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK3(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK4(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK5(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK6(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK7(ip6_current_dest_addr(ip_data_p)),
-			     IP6_ADDR_BLOCK8(ip6_current_dest_addr
-					     (ip_data_p))));
-		/* Don't send ICMP messages in response to ICMP messages */
-		if (IP6H_NEXTH(iphdr) != IP6_NEXTH_ICMP6) {
-			icmp6_dest_unreach(p, ICMP6_DUR_NO_ROUTE);
-		}
-		IP6_STATS_INC(ip6.rterr);
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-#if DPIP_IPV6_SCOPES
-	/* Do not forward packets with a zoned (e.g., link-local) source address
-	 * outside of their zone. We determined the zone a bit earlier, so we know
-	 * that the address is properly zoned here, so we can safely use has_zone.
-	 * Also skip packets with a loopback source address (link-local implied). */
-	if ((ip6_addr_has_zone(ip6_current_src_addr(ip_data_p)) &&
-	     !ip6_addr_test_zone(ip6_current_src_addr(ip_data_p), netif)) ||
-	    ip6_addr_isloopback(ip6_current_src_addr(ip_data_p))) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_forward: not forwarding packet beyond its source address zone.\n"));
-		IP6_STATS_INC(ip6.rterr);
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-#endif /* DPIP_IPV6_SCOPES */
-	/* Do not forward packets onto the same network interface on which
-	 * they arrived. */
-	if (netif == inp) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_forward: not bouncing packets back on incoming interface.\n"));
-		IP6_STATS_INC(ip6.rterr);
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-
-	/* decrement HL */
-	IP6H_HOPLIM_SET(iphdr, IP6H_HOPLIM(iphdr) - 1);
-	/* send ICMP6 if HL == 0 */
-	if (IP6H_HOPLIM(iphdr) == 0) {
-		/* Don't send ICMP messages in response to ICMP messages */
-		if (IP6H_NEXTH(iphdr) != IP6_NEXTH_ICMP6) {
-			icmp6_time_exceeded(p, ICMP6_TE_HL);
-		}
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-
-	if (netif->mtu && (rte_pktmbuf_pkt_len(p) > netif->mtu)) {
-		/* Don't send ICMP messages in response to ICMP messages */
-		if (IP6H_NEXTH(iphdr) != IP6_NEXTH_ICMP6) {
-			icmp6_packet_too_big(p, netif->mtu);
-		}
-		IP6_STATS_INC(ip6.drop);
-		return;
-	}
-
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("ip6_forward: forwarding packet to %" X16_F ":%" X16_F ":%"
-		     X16_F ":%" X16_F ":%" X16_F ":%" X16_F ":%" X16_F ":%"
-		     X16_F "\n",
-		     IP6_ADDR_BLOCK1(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK2(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK3(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK4(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK5(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK6(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK7(ip6_current_dest_addr(ip_data_p)),
-		     IP6_ADDR_BLOCK8(ip6_current_dest_addr(ip_data_p))));
-
-	/* transmit mbuf on chosen interface */
-	netif->output_ip6(netif, p, ip6_current_dest_addr(ip_data_p));
-	IP6_STATS_INC(ip6.fw);
-	IP6_STATS_INC(ip6.xmit);
-	return;
-}
-#endif /* DPIP_IPV6_FORWARD */
 
 /** Return true if the current input packet should be accepted on this netif */
 static int ip6_input_accept(struct netif *netif, struct ip_data *ip_data_p)
@@ -467,13 +328,6 @@ static int ip6_input_accept(struct netif *netif, struct ip_data *ip_data_p)
 			if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i)) &&
 			    ip6_addr_eq(ip6_current_dest_addr(ip_data_p),
 					netif_ip6_addr(netif, i))
-#if IPV6_CUSTOM_SCOPES
-			    &&
-			    (!ip6_addr_has_zone(ip6_current_src_addr(ip_data_p))
-			     ||
-			     ip6_addr_test_zone(ip6_current_src_addr(ip_data_p),
-						netif))
-#endif /* IPV6_CUSTOM_SCOPES */
 			    ) {
 				/* accept on this netif */
 				return 1;
@@ -483,56 +337,53 @@ static int ip6_input_accept(struct netif *netif, struct ip_data *ip_data_p)
 	return 0;
 }
 
-/**
- * This function is called by the network interface device driver when
- * an IPv6 packet is received. The function does the basic checks of the
- * IP header such as packet size being at least larger than the header
- * size etc. If the packet was not destined for us, the packet is
- * forwarded (using ip6_forward).
- *
- * Finally, the packet is sent to the upper layer protocol input function.
- *
- * @param p the received IPv6 packet (p->payload points to IPv6 header)
- * @param inp the netif on which this packet was received
- * @return ERR_OK if the packet was processed (could return ERR_* if it wasn't
- *         processed, but currently always returns ERR_OK)
- */
-err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
+/* Walks the options of a Hop-by-Hop or Destination Options header of hlen
+ * bytes at h.  None is implemented, so each acts by its type's top two
+ * bits (RFC 8200 4.2).  Returns nonzero when the packet is to be dropped. */
+static int ip6_options_drop(struct rte_mbuf *p, struct ip_data *ipd,
+			    const u8_t *h, u16_t hlen)
+{
+	u16_t off = 2;
+
+	while (off < hlen) {
+		if (h[off] == IP6_PAD1_OPTION) {
+			off++;
+			continue;
+		}
+		/* a type with a length byte needs both inside */
+		if (off + IP6_OPT_HLEN > hlen)
+			break;
+		switch (h[off] >> 6) {
+		case 0:
+			break;
+		case 3:
+			if (ip6_addr_ismulticast(ip6_current_dest_addr(ipd)))
+				return 1;
+			/* fall through */
+		case 2:
+			icmp6_param_problem(p, ipd, ICMP6_PP_OPTION, &h[off]);
+			/* fall through */
+		default:
+			return 1;
+		}
+		off = (u16_t) (off + IP6_OPT_HLEN + h[off + 1]);
+	}
+	return 0;
+}
+
+static err_t ip6_input_deliver(struct rte_mbuf *p, struct netif *inp)
 {
 	struct dpip_ip6_hdr *ip6hdr;
 	struct netif *netif;
 	const u8_t *nexth;
 	u16_t hlen, hlen_tot;	/* the current header length */
-#if 0				/*IP_ACCEPT_LINK_LAYER_ADDRESSING */
-	@todo int check_ip_src = 1;
-#endif /* IP_ACCEPT_LINK_LAYER_ADDRESSING */
-#if DPIP_RAW
-	raw_input_state_t raw_status;
-#endif /* DPIP_RAW */
-	struct ip_data ip_data;
+	struct ip_data ip_data = { 0 };
 
 	IP6_STATS_INC(ip6.recv);
 
-	/* identify the IP header */
+	/* header length exceeds first mbuf length, or ip length exceeds total mbuf length?
+	   Before any field is read: the header may not all be there. */
 	ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
-	if (IP6H_V(ip6hdr) != 6) {
-		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_WARNING,
-			    ("IPv6 packet dropped due to bad version number %"
-			     U32_F "\n", IP6H_V(ip6hdr)));
-		rte_pktmbuf_free(p);
-		IP6_STATS_INC(ip6.err);
-		IP6_STATS_INC(ip6.drop);
-		return ERR_OK;
-	}
-
-#ifdef DPIP_HOOK_IP6_INPUT
-	if (DPIP_HOOK_IP6_INPUT(p, inp)) {
-		/* the packet has been eaten */
-		return ERR_OK;
-	}
-#endif
-
-	/* header length exceeds first mbuf length, or ip length exceeds total mbuf length? */
 	if ((IP6_HLEN > rte_pktmbuf_data_len(p))
 	    || (IP6H_PLEN(ip6hdr) > (rte_pktmbuf_pkt_len(p) - IP6_HLEN))) {
 		if (IP6_HLEN > rte_pktmbuf_data_len(p)) {
@@ -542,9 +393,7 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 				     "), IP packet dropped.\n",
 				     (u16_t) IP6_HLEN,
 				     rte_pktmbuf_data_len(p)));
-		}
-		if ((IP6H_PLEN(ip6hdr) + IP6_HLEN) >
-		    (int)rte_pktmbuf_pkt_len(p)) {
+		} else {
 			DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
 				    ("IPv6 (plen %" U16_F
 				     ") is longer than mbuf (len %" U16_F
@@ -559,19 +408,44 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 		return ERR_OK;
 	}
 
+	/* identify the IP header */
+	if (IP6H_V(ip6hdr) != 6) {
+		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_WARNING,
+			    ("IPv6 packet dropped due to bad version number %"
+			     U32_F "\n", IP6H_V(ip6hdr)));
+		rte_pktmbuf_free(p);
+		IP6_STATS_INC(ip6.err);
+		IP6_STATS_INC(ip6.drop);
+		return ERR_OK;
+	}
+
 	/* Trim pbuf. This should have been done at the netif layer,
-	 * but we'll do it anyway just to be sure that its done. */
-	pbuf_realloc(p, (u16_t) (IP6_HLEN + IP6H_PLEN(ip6hdr)));
+	 * but we'll do it anyway just to be sure that its done.
+	 * pbuf_realloc() counts in 16 bits, which neither a payload near
+	 * 64 KB with its header nor what trails one that long fits: such a
+	 * packet is whole or it is dropped. */
+	if (rte_pktmbuf_pkt_len(p) > (u32_t) IP6_HLEN + IP6H_PLEN(ip6hdr)) {
+		if (rte_pktmbuf_pkt_len(p) > 0xFFFF) {
+			rte_pktmbuf_free(p);
+			IP6_STATS_INC(ip6.lenerr);
+			IP6_STATS_INC(ip6.drop);
+			return ERR_OK;
+		}
+		pbuf_realloc(p, (u16_t) (IP6_HLEN + IP6H_PLEN(ip6hdr)));
+	}
 
 	/* copy IP addresses to aligned ip6_addr_t */
-	ip_addr_copy_from_ip6_packed(ip_data.current_iphdr_dest, ip6hdr->dest);
-	ip_addr_copy_from_ip6_packed(ip_data.current_iphdr_src, ip6hdr->src);
+	ip_addr_copy_from_ip6_packed(ip_data.current_iphdr_dest, IP6HDR_DEST(ip6hdr));
+	ip_addr_copy_from_ip6_packed(ip_data.current_iphdr_src, IP6HDR_SRC(ip6hdr));
 
 	/* Don't accept virtual IPv4 mapped IPv6 addresses.
-	 * Don't accept multicast source addresses. */
+	 * Don't accept multicast source addresses.
+	 * The loopback address never appears outside a node (RFC 4291 2.5.3). */
 	if (ip6_addr_isipv4mappedipv6(ip_2_ip6(&ip_data.current_iphdr_dest)) ||
 	    ip6_addr_isipv4mappedipv6(ip_2_ip6(&ip_data.current_iphdr_src)) ||
-	    ip6_addr_ismulticast(ip_2_ip6(&ip_data.current_iphdr_src))) {
+	    ip6_addr_ismulticast(ip_2_ip6(&ip_data.current_iphdr_src)) ||
+	    ip6_addr_isloopback(ip_2_ip6(&ip_data.current_iphdr_src)) ||
+	    ip6_addr_isloopback(ip_2_ip6(&ip_data.current_iphdr_dest))) {
 		/* free (drop) packet mbufs */
 		rte_pktmbuf_free(p);
 		IP6_STATS_INC(ip6.err);
@@ -604,11 +478,14 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 			(ip6_current_dest_addr(&ip_data))) {
 			u8_t i;
 			/* Filter solicited node packets when MLD is not enabled
-			 * (for Neighbor discovery). */
+			 * (for Neighbor discovery).  A tentative address's group
+			 * is joined too: another node's DAD probe (RFC 4862 5.4.2). */
 			netif = NULL;
 			for (i = 0; i < DPIP_IPV6_NUM_ADDRESSES; i++) {
-				if (ip6_addr_isvalid
-				    (netif_ip6_addr_state(inp, i))
+				if ((ip6_addr_isvalid
+				     (netif_ip6_addr_state(inp, i)) ||
+				     ip6_addr_istentative
+				     (netif_ip6_addr_state(inp, i)))
 				    &&
 				    ip6_addr_solicitednode_eq
 				    (ip6_current_dest_addr(&ip_data),
@@ -631,7 +508,6 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 			netif = inp;
 		} else {
 			netif = NULL;
-#if !IPV6_CUSTOM_SCOPES
 			/* Shortcut: stop looking for other interfaces if either the source or
 			 * the destination has a scope constrained to this interface. Custom
 			 * scopes may break the 1:1 link/interface mapping, however. */
@@ -642,9 +518,7 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 						 (&ip_data))) {
 				goto netif_found;
 			}
-#endif /* !IPV6_CUSTOM_SCOPES */
 
-#if !DPIP_SINGLE_NETIF
 			NETIF_FOREACH(netif) {
 				if (netif == inp) {
 					/* we checked that before already */
@@ -654,7 +528,6 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 					break;
 				}
 			}
-#endif /* !DPIP_SINGLE_NETIF */
 		}
  netif_found:
 		DPIP_DEBUGF(IP6_DEBUG,
@@ -675,18 +548,11 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 		goto ip6_input_cleanup;
 	}
 
-	/* packet not for us? */
+	/* packet not for us */
 	if (netif == NULL) {
-		/* packet not for us, route or discard */
 		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_TRACE,
 			    ("ip6_input: packet not for us.\n"));
-#if DPIP_IPV6_FORWARD
-		/* non-multicast packet? */
-		if (!ip6_addr_ismulticast(ip6_current_dest_addr(&ip_data))) {
-			/* try to forward IP packet on (other) interfaces */
-			ip6_forward(p, &ip_data, ip6hdr, inp);
-		}
-#endif /* DPIP_IPV6_FORWARD */
+		IP6_STATS_INC(ip6.drop);
 		rte_pktmbuf_free(p);
 		goto ip6_input_cleanup;
 	}
@@ -701,7 +567,6 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 	hlen = hlen_tot = IP6_HLEN;
 
 	DPIP_DEBUGF(IP6_DEBUG, ("ip6_input: \n"));
-	ip6_debug_print(p);
 	DPIP_DEBUGF(IP6_DEBUG,
 		    ("ip6_input: p->len %" U16_F " p->tot_len %" U16_F "\n",
 		     rte_pktmbuf_data_len(p), rte_pktmbuf_pkt_len(p)));
@@ -713,266 +578,19 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 	while (*nexth != IP6_NEXTH_NONE) {
 		switch (*nexth) {
 		case IP6_NEXTH_HOPBYHOP:
-			{
-				s32_t opt_offset;
-				struct ip6_hbh_hdr *hbh_hdr;
-				struct ip6_opt_hdr *opt_hdr;
-				DPIP_DEBUGF(IP6_DEBUG,
-					    ("ip6_input: packet with Hop-by-Hop options header\n"));
-
-				/* Get and check the header length, while staying in packet bounds. */
-				hbh_hdr =
-				    rte_pktmbuf_mtod(p, struct ip6_hbh_hdr *);
-
-				/* Get next header type. */
-				nexth = &IP6_HBH_NEXTH(hbh_hdr);
-
-				/* Get the header length. */
-				hlen = (u16_t) (8 * (1 + hbh_hdr->_hlen));
-
-				if ((rte_pktmbuf_pkt_len(p) < 8)
-				    || (hlen > rte_pktmbuf_pkt_len(p))) {
-					DPIP_DEBUGF(IP6_DEBUG |
-						    DPIP_DBG_LEVEL_SERIOUS,
-						    ("IPv6 options header (hlen %"
-						     U16_F
-						     ") does not fit in first mbuf (len %"
-						     U16_F
-						     "), IPv6 packet dropped.\n",
-						     hlen,
-						     rte_pktmbuf_pkt_len(p)));
-					/* free (drop) packet mbufs */
-					rte_pktmbuf_free(p);
-					IP6_STATS_INC(ip6.lenerr);
-					IP6_STATS_INC(ip6.drop);
-					goto ip6_input_cleanup;
-				}
-
-				hlen_tot = (u16_t) (hlen_tot + hlen);
-
-				/* The extended option header starts right after Hop-by-Hop header. */
-				opt_offset = IP6_HBH_HLEN;
-				while (opt_offset < hlen) {
-					s32_t opt_dlen = 0;
-
-					opt_hdr =
-					    (struct ip6_opt_hdr *)((u8_t *)
-								   hbh_hdr +
-								   opt_offset);
-
-					switch (IP6_OPT_TYPE(opt_hdr)) {
-						/* @todo: process IPV6 Hop-by-Hop option data */
-					case IP6_PAD1_OPTION:
-						/* PAD1 option doesn't have length and value field */
-						opt_dlen = -1;
-						break;
-					case IP6_PADN_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					case IP6_ROUTER_ALERT_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					case IP6_JUMBO_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					default:
-						/* Check 2 MSB of Hop-by-Hop header type. */
-						switch (IP6_OPT_TYPE_ACTION
-							(opt_hdr)) {
-						case 1:
-							/* Discard the packet. */
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid Hop-by-Hop option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						case 2:
-							/* Send ICMP Parameter Problem */
-							icmp6_param_problem(p,
-									    &ip_data,
-									    ICMP6_PP_OPTION,
-									    opt_hdr);
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid Hop-by-Hop option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						case 3:
-							/* Send ICMP Parameter Problem if destination address is not a multicast address */
-							if (!ip6_addr_ismulticast(ip6_current_dest_addr(&ip_data))) {
-								icmp6_param_problem
-								    (p,
-								     &ip_data,
-								     ICMP6_PP_OPTION,
-								     opt_hdr);
-							}
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid Hop-by-Hop option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						default:
-							/* Skip over this option. */
-							opt_dlen =
-							    IP6_OPT_DLEN
-							    (opt_hdr);
-							break;
-						}
-						break;
-					}
-
-					/* Adjust the offset to move to the next extended option header */
-					opt_offset =
-					    opt_offset + IP6_OPT_HLEN +
-					    opt_dlen;
-				}
-
-				rte_pktmbuf_adj(p, hlen);
-				break;
-			}
 		case IP6_NEXTH_DESTOPTS:
-			{
-				s32_t opt_offset;
-				struct ip6_dest_hdr *dest_hdr;
-				struct ip6_opt_hdr *opt_hdr;
-				DPIP_DEBUGF(IP6_DEBUG,
-					    ("ip6_input: packet with Destination options header\n"));
-
-				dest_hdr =
-				    rte_pktmbuf_mtod(p, struct ip6_dest_hdr *);
-
-				/* Get next header type. */
-				nexth = &IP6_DEST_NEXTH(dest_hdr);
-
-				/* Get the header length. */
-				hlen = 8 * (1 + dest_hdr->_hlen);
-				if ((rte_pktmbuf_data_len(p) < 8)
-				    || (hlen > rte_pktmbuf_data_len(p))) {
-					DPIP_DEBUGF(IP6_DEBUG |
-						    DPIP_DBG_LEVEL_SERIOUS,
-						    ("IPv6 options header (hlen %"
-						     U16_F
-						     ") does not fit in first mbuf (len %"
-						     U16_F
-						     "), IPv6 packet dropped.\n",
-						     hlen,
-						     rte_pktmbuf_data_len(p)));
-					/* free (drop) packet mbufs */
-					rte_pktmbuf_free(p);
-					IP6_STATS_INC(ip6.lenerr);
-					IP6_STATS_INC(ip6.drop);
-					goto ip6_input_cleanup;
-				}
-
-				hlen_tot = (u16_t) (hlen_tot + hlen);
-
-				/* The extended option header starts right after Destination header. */
-				opt_offset = IP6_DEST_HLEN;
-				while (opt_offset < hlen) {
-					s32_t opt_dlen = 0;
-
-					opt_hdr =
-					    (struct ip6_opt_hdr *)((u8_t *)
-								   dest_hdr +
-								   opt_offset);
-
-					switch (IP6_OPT_TYPE(opt_hdr)) {
-						/* @todo: process IPV6 Destination option data */
-					case IP6_PAD1_OPTION:
-						/* PAD1 option deosn't have length and value field */
-						opt_dlen = -1;
-						break;
-					case IP6_PADN_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					case IP6_ROUTER_ALERT_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					case IP6_JUMBO_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					case IP6_HOME_ADDRESS_OPTION:
-						opt_dlen =
-						    IP6_OPT_DLEN(opt_hdr);
-						break;
-					default:
-						/* Check 2 MSB of Destination header type. */
-						switch (IP6_OPT_TYPE_ACTION
-							(opt_hdr)) {
-						case 1:
-							/* Discard the packet. */
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid destination option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						case 2:
-							/* Send ICMP Parameter Problem */
-							icmp6_param_problem(p,
-									    &ip_data,
-									    ICMP6_PP_OPTION,
-									    opt_hdr);
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid destination option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						case 3:
-							/* Send ICMP Parameter Problem if destination address is not a multicast address */
-							if (!ip6_addr_ismulticast(ip6_current_dest_addr(&ip_data))) {
-								icmp6_param_problem
-								    (p,
-								     &ip_data,
-								     ICMP6_PP_OPTION,
-								     opt_hdr);
-							}
-							DPIP_DEBUGF(IP6_DEBUG,
-								    ("ip6_input: packet with invalid destination option type dropped.\n"));
-							rte_pktmbuf_free(p);
-							IP6_STATS_INC(ip6.drop);
-							goto ip6_input_cleanup;
-						default:
-							/* Skip over this option. */
-							opt_dlen =
-							    IP6_OPT_DLEN
-							    (opt_hdr);
-							break;
-						}
-						break;
-					}
-
-					/* Adjust the offset to move to the next extended option header */
-					opt_offset =
-					    opt_offset + IP6_OPT_HLEN +
-					    opt_dlen;
-				}
-
-				rte_pktmbuf_adj(p, hlen);
-				break;
-			}
 		case IP6_NEXTH_ROUTING:
 			{
-				struct ip6_rout_hdr *rout_hdr;
+				/* all three start {next header, 8-octet units past the first 8} */
+				u8_t *h = rte_pktmbuf_mtod(p, u8_t *);
+
 				DPIP_DEBUGF(IP6_DEBUG,
-					    ("ip6_input: packet with Routing header\n"));
-
-				rout_hdr =
-				    rte_pktmbuf_mtod(p, struct ip6_rout_hdr *);
-
-				/* Get next header type. */
-				nexth = &IP6_ROUT_NEXTH(rout_hdr);
-
-				/* Get the header length. */
-				hlen = 8 * (1 + rout_hdr->_hlen);
-
-				if ((rte_pktmbuf_data_len(p) < 8)
-				    || (hlen > rte_pktmbuf_data_len(p))) {
+					    ("ip6_input: packet with extension header %"
+					     U16_F "\n", (u16_t) *nexth));
+				/* its length is in the second byte, if there is one */
+				hlen = rte_pktmbuf_data_len(p) < 8 ? 8 :
+				    (u16_t) (8 * (1 + h[1]));
+				if (hlen > rte_pktmbuf_data_len(p)) {
 					DPIP_DEBUGF(IP6_DEBUG |
 						    DPIP_DBG_LEVEL_SERIOUS,
 						    ("IPv6 options header (hlen %"
@@ -982,52 +600,19 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 						     "), IPv6 packet dropped.\n",
 						     hlen,
 						     rte_pktmbuf_data_len(p)));
-					/* free (drop) packet mbufs */
-					rte_pktmbuf_free(p);
-					IP6_STATS_INC(ip6.lenerr);
-					IP6_STATS_INC(ip6.drop);
-					goto ip6_input_cleanup;
+					goto lenerr;
 				}
-
-				/* Skip over this header. */
+				if (*nexth != IP6_NEXTH_ROUTING) {
+					if (ip6_options_drop(p, &ip_data, h, hlen))
+						goto drop;
+				} else if (IP6_ROUT_SEG_LEFT((struct ip6_rout_hdr *)h)) {
+					/* no routing type is implemented (RFC 8200 4.4) */
+					icmp6_param_problem(p, &ip_data, ICMP6_PP_FIELD,
+							    &IP6_ROUT_TYPE((struct ip6_rout_hdr *)h));
+					goto drop;
+				}
+				nexth = &h[0];
 				hlen_tot = (u16_t) (hlen_tot + hlen);
-
-				/* if segment left value is 0 in routing header, ignore the option */
-				if (IP6_ROUT_SEG_LEFT(rout_hdr)) {
-					/* The length field of routing option header must be even */
-					if (rout_hdr->_hlen & 0x1) {
-						/* Discard and send parameter field error */
-						icmp6_param_problem(p, &ip_data,
-								    ICMP6_PP_FIELD,
-								    &rout_hdr->
-								    _hlen);
-						DPIP_DEBUGF(IP6_DEBUG,
-							    ("ip6_input: packet with invalid routing type dropped\n"));
-						rte_pktmbuf_free(p);
-						IP6_STATS_INC(ip6.drop);
-						goto ip6_input_cleanup;
-					}
-
-					switch (IP6_ROUT_TYPE(rout_hdr)) {
-						/* TODO: process routing by the type */
-					case IP6_ROUT_TYPE2:
-						break;
-					case IP6_ROUT_RPL:
-						break;
-					default:
-						/* Discard unrecognized routing type and send parameter field error */
-						icmp6_param_problem(p, &ip_data,
-								    ICMP6_PP_FIELD,
-								    &IP6_ROUT_TYPE
-								    (rout_hdr));
-						DPIP_DEBUGF(IP6_DEBUG,
-							    ("ip6_input: packet with invalid routing type dropped\n"));
-						rte_pktmbuf_free(p);
-						IP6_STATS_INC(ip6.drop);
-						goto ip6_input_cleanup;
-					}
-				}
-
 				rte_pktmbuf_adj(p, hlen);
 				break;
 			}
@@ -1039,6 +624,7 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 
 				frag_hdr =
 				    rte_pktmbuf_mtod(p, struct ip6_frag_hdr *);
+				ip_data.current_ip6_fragmented = 1;
 
 				/* Get next header type. */
 				nexth = &IP6_FRAG_NEXTH(frag_hdr);
@@ -1059,8 +645,6 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 						     rte_pktmbuf_data_len(p)));
 					/* free (drop) packet mbufs */
 					rte_pktmbuf_free(p);
-					IP6_FRAG_STATS_INC(ip6_frag.lenerr);
-					IP6_FRAG_STATS_INC(ip6_frag.drop);
 					goto ip6_input_cleanup;
 				}
 
@@ -1074,7 +658,7 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 							    ICMP6_PP_FIELD,
 							    DPIP_PACKED_CAST
 							    (const void *,
-							     &ip6hdr->_plen));
+							     &ip6hdr->payload_len));
 					DPIP_DEBUGF(IP6_DEBUG,
 						    ("ip6_input: packet with invalid payload length dropped\n"));
 					rte_pktmbuf_free(p);
@@ -1084,43 +668,16 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 
 				/* Offset == 0 and more_fragments == 0? */
 				if ((frag_hdr->_fragment_offset &
-				     PP_HTONS(IP6_FRAG_OFFSET_MASK |
+				     RTE_BE16(IP6_FRAG_OFFSET_MASK |
 					      IP6_FRAG_MORE_FLAG)) == 0) {
 					/* This is a 1-fragment packet. Skip this header and continue. */
 					rte_pktmbuf_adj(p, hlen);
-				} else {
-#if DPIP_IPV6_REASS
-					/* reassemble the packet */
-					ip_data.current_ip_header_tot_len =
-					    hlen_tot;
-					p = ip6_reass(p);
-					/* packet not fully reassembled yet? */
-					if (p == NULL) {
-						goto ip6_input_cleanup;
-					}
-
-					/* Returned p points to IPv6 header.
-					 * Update all our variables and pointers and continue. */
-					ip6hdr =
-					    rte_pktmbuf_mtod(p,
-							     struct dpip_ip6_hdr
-							     *);
-					ip_data.current_ip6_header = ip6hdr;
-					nexth = &IP6H_NEXTH(ip6hdr);
-					hlen = hlen_tot = IP6_HLEN;
-					rte_pktmbuf_adj(p, hlen);
-
-#else /* DPIP_IPV6_REASS */
-					/* free (drop) packet mbufs */
-					DPIP_DEBUGF(IP6_DEBUG,
-						    ("ip6_input: packet with Fragment header dropped (with DPIP_IPV6_REASS==0)\n"));
-					rte_pktmbuf_free(p);
-					IP6_STATS_INC(ip6.opterr);
-					IP6_STATS_INC(ip6.drop);
-					goto ip6_input_cleanup;
-#endif /* DPIP_IPV6_REASS */
+					break;
 				}
-				break;
+				/* no reassembly: a fragment is nobody's */
+				rte_pktmbuf_free(p);
+				IP6_STATS_INC(ip6.drop);
+				goto ip6_input_cleanup;
 			}
 		default:
 			goto options_done;
@@ -1143,69 +700,40 @@ err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 	/* send to upper layers */
 	ip_data.current_ip_header_tot_len = hlen_tot;
 
-#if DPIP_RAW
-	/* p points to IPv6 header again for raw_input. */
-	rte_pktmbuf_prepend(p, hlen_tot);
-	/* raw input did not eat the packet? */
-	raw_status = raw_input(p, inp);
-	if (raw_status != RAW_INPUT_EATEN) {
-		/* Point to payload. */
-		rte_pktmbuf_adj(p, hlen);
-#else /* DPIP_RAW */
-	{
-#endif /* DPIP_RAW */
-		switch (*nexth) {
-		case IP6_NEXTH_NONE:
-			rte_pktmbuf_free(p);
-			break;
-#if DPIP_UDP
-		case IP6_NEXTH_UDP:
-#if DPIP_UDPLITE
-		case IP6_NEXTH_UDPLITE:
-#endif /* DPIP_UDPLITE */
-			udp_input(p, inp);
-			break;
-#endif /* DPIP_UDP */
-#if DPIP_TCP
-		case IP6_NEXTH_TCP:
-			tcp_input(p, inp, &ip_data);
-			break;
-#endif /* DPIP_TCP */
-		case IP6_NEXTH_ICMP6:
-			icmp6_input(p, inp, &ip_data);
-			break;
-		default:
-#if DPIP_RAW
-			if (raw_status == RAW_INPUT_DELIVERED) {
-				/* @todo: ipv6 mib in-delivers? */
-			} else
-#endif /* DPIP_RAW */
-			{
-				/* p points to IPv6 header again for raw_input. */
-				rte_pktmbuf_prepend(p, hlen_tot);
-				/* send ICMP parameter problem unless it was a multicast or ICMPv6 */
-				if ((!ip6_addr_ismulticast
-				     (ip6_current_dest_addr(&ip_data)))
-				    && (IP6H_NEXTH(ip6hdr) !=
-					IP6_NEXTH_ICMP6)) {
-					icmp6_param_problem(p, &ip_data,
-							    ICMP6_PP_HEADER,
-							    nexth);
-				}
-				DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
-					    ("ip6_input: Unsupported transport protocol %"
-					     U16_F "\n",
-					     (u16_t) IP6H_NEXTH(ip6hdr)));
-				IP6_STATS_INC(ip6.proterr);
-				IP6_STATS_INC(ip6.drop);
-			}
-			rte_pktmbuf_free(p);
-			break;
-		}
+	ip_set_current_input(&ip_data);
+	/* p points to the payload (past every extension header) */
+	switch (*nexth) {
+	case IP6_NEXTH_NONE:
+		rte_pktmbuf_free(p);
+		break;
+	case IP6_NEXTH_UDP:
+		udp_input(p, inp, &ip_data);
+		break;
+	case IP6_NEXTH_ICMP6:
+		icmp6_input(p, inp, &ip_data);
+		break;
+	default:
+		/* p points to IPv6 header again for the error */
+		rte_pktmbuf_prepend(p, hlen_tot);
+		icmp6_param_problem(p, &ip_data, ICMP6_PP_HEADER, nexth);
+		DPIP_DEBUGF(IP6_DEBUG | DPIP_DBG_LEVEL_SERIOUS,
+			    ("ip6_input: Unsupported transport protocol %"
+			     U16_F "\n",
+			     (u16_t) IP6H_NEXTH(ip6hdr)));
+		IP6_STATS_INC(ip6.proterr);
+		IP6_STATS_INC(ip6.drop);
+		rte_pktmbuf_free(p);
+		break;
 	}
 
  ip6_input_cleanup:
 
+	return ERR_OK;
+ lenerr:
+	IP6_STATS_INC(ip6.lenerr);
+ drop:
+	rte_pktmbuf_free(p);
+	IP6_STATS_INC(ip6.drop);
 	return ERR_OK;
 }
 
@@ -1272,7 +800,6 @@ ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t *src,
 
 	/* Should the IPv6 header be generated or is it already included in p? */
 	if (dest != DPIP_IP_HDRINCL) {
-#if DPIP_IPV6_SCOPES
 		/* If the destination address is scoped but lacks a zone, add a zone now,
 		 * based on the outgoing interface. The lower layers (e.g., nd6) absolutely
 		 * require addresses to be properly zoned for correctness. In some cases,
@@ -1284,7 +811,7 @@ ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t *src,
 			ip6_addr_assign_zone(&dest_addr, IP6_UNKNOWN, netif);
 			dest = &dest_addr;
 		}
-#endif /* DPIP_IPV6_SCOPES */
+
 
 		/* generate IPv6 header */
 		if (rte_pktmbuf_prepend(p, IP6_HLEN) == NULL) {
@@ -1303,9 +830,13 @@ ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t *src,
 		IP6H_NEXTH_SET(ip6hdr, nexth);
 
 		/* dest cannot be NULL here */
-		ip6_addr_copy_to_packed(ip6hdr->dest, *dest);
+		ip6_addr_copy_to_packed(IP6HDR_DEST(ip6hdr), *dest);
 
 		IP6H_VTCFL_SET(ip6hdr, 6, tc, 0);
+		if (rte_pktmbuf_pkt_len(p) - IP6_HLEN > 0xFFFF) {
+			IP6_STATS_INC(ip6.lenerr);
+			return ERR_VAL;	/* the payload length is 16 bits */
+		}
 		IP6H_PLEN_SET(ip6hdr,
 			      (u16_t) (rte_pktmbuf_pkt_len(p) - IP6_HLEN));
 
@@ -1313,201 +844,56 @@ ip6_output_if_src(struct rte_mbuf *p, const ip6_addr_t *src,
 			src = IP6_ADDR_ANY6;
 		}
 		/* src cannot be NULL here */
-		ip6_addr_copy_to_packed(ip6hdr->src, *src);
+		ip6_addr_copy_to_packed(IP6HDR_SRC(ip6hdr), *src);
 
 	} else {
 		/* IP header already included in p */
 		ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
-		ip6_addr_copy_from_packed(dest_addr, ip6hdr->dest);
+		ip6_addr_copy_from_packed(dest_addr, IP6HDR_DEST(ip6hdr));
 		ip6_addr_assign_zone(&dest_addr, IP6_UNKNOWN, netif);
 		dest = &dest_addr;
 	}
 
+	/* RFC 4291 2.5.2: never a destination */
+	if (ip6_addr_isany(dest)) {
+		IP6_STATS_INC(ip6.rterr);
+		return ERR_RTE;
+	}
 	IP6_STATS_INC(ip6.xmit);
 
 	DPIP_DEBUGF(IP6_DEBUG,
 		    ("ip6_output_if: %c%c%" U16_F "\n", netif->name[0],
 		     netif->name[1], (u16_t) netif->num));
-	ip6_debug_print(p);
 
-#if DPIP_IPV6_FRAG
-	/* don't fragment if interface has mtu set to 0 [loopif] */
-	if (netif_mtu6(netif)
-	    && (rte_pktmbuf_pkt_len(p) >
-		nd6_get_destination_mtu(dest, netif))) {
-		return ip6_frag(p, netif, dest);
+
+	if (netif->mtu) {
+		/* no fragmentation: what the path cannot carry is refused */
+		if (rte_pktmbuf_pkt_len(p) > nd6_get_destination_mtu(dest, netif))
+			return ERR_VAL;
 	}
-#endif /* DPIP_IPV6_FRAG */
-
+	ip_tx_cksum_prepare(netif, p, IP6_HLEN, 1, 0);
 	DPIP_DEBUGF(IP6_DEBUG, ("netif->output_ip6()\n"));
 	return netif->output_ip6(netif, p, dest);
 }
 
 /**
- * Simple interface to ip6_output_if. It finds the outgoing network
- * interface and calls upon ip6_output_if to do the actual work.
+ * This function is called by the network interface device driver when
+ * an IPv6 packet is received. The function does the basic checks of the
+ * IP header such as packet size being at least larger than the header
+ * size etc. If the packet was not destined for us, the packet is
+ * forwarded (using ip6_forward).
  *
- * @param p the packet to send (p->payload points to the data, e.g. next
-            protocol header; if dest == DPIP_IP_HDRINCL, p already includes an
-            IPv6 header and p->payload points to that IPv6 header)
- * @param src the source IPv6 address to send from (if src == IP6_ADDR_ANY, an
- *         IP address of the netif is selected and used as source address.
- *         if src == NULL, IP6_ADDR_ANY is used as source)
- * @param dest the destination IPv6 address to send the packet to
- * @param hl the Hop Limit value to be set in the IPv6 header
- * @param tc the Traffic Class value to be set in the IPv6 header
- * @param nexth the Next Header to be set in the IPv6 header
+ * Finally, the packet is sent to the upper layer protocol input function.
  *
- * @return ERR_RTE if no route is found
- *         see ip_output_if() for more return values
+ * @param p the received IPv6 packet (p->payload points to IPv6 header)
+ * @param inp the netif on which this packet was received
+ * @return ERR_OK if the packet was processed (could return ERR_* if it wasn't
+ *         processed, but currently always returns ERR_OK)
  */
-err_t
-ip6_output(struct rte_mbuf *p, const ip6_addr_t *src, const ip6_addr_t *dest,
-	   u8_t hl, u8_t tc, u8_t nexth)
+err_t ip6_input(struct rte_mbuf *p, struct netif *inp)
 {
-	struct netif *netif;
-	struct dpip_ip6_hdr *ip6hdr;
-	ip6_addr_t src_addr, dest_addr;
+	err_t err = ip6_input_deliver(p, inp);
 
-	DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
-
-	if (dest != DPIP_IP_HDRINCL) {
-		netif = ip6_route(src, dest);
-	} else {
-		/* IP header included in p, read addresses. */
-		ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
-		ip6_addr_copy_from_packed(src_addr, ip6hdr->src);
-		ip6_addr_copy_from_packed(dest_addr, ip6hdr->dest);
-		netif = ip6_route(&src_addr, &dest_addr);
-		dest = &dest_addr;
-	}
-
-	if (netif == NULL) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_output: no route for %" X16_F ":%" X16_F ":%"
-			     X16_F ":%" X16_F ":%" X16_F ":%" X16_F ":%" X16_F
-			     ":%" X16_F "\n", IP6_ADDR_BLOCK1(dest),
-			     IP6_ADDR_BLOCK2(dest), IP6_ADDR_BLOCK3(dest),
-			     IP6_ADDR_BLOCK4(dest), IP6_ADDR_BLOCK5(dest),
-			     IP6_ADDR_BLOCK6(dest), IP6_ADDR_BLOCK7(dest),
-			     IP6_ADDR_BLOCK8(dest)));
-		IP6_STATS_INC(ip6.rterr);
-		return ERR_RTE;
-	}
-
-	return ip6_output_if(p, src, dest, hl, tc, nexth, netif);
-}
-
-#if DPIP_NETIF_USE_HINTS
-/** Like ip6_output, but takes and addr_hint pointer that is passed on to netif->addr_hint
- *  before calling ip6_output_if.
- *
- * @param p the packet to send (p->payload points to the data, e.g. next
-            protocol header; if dest == DPIP_IP_HDRINCL, p already includes an
-            IPv6 header and p->payload points to that IPv6 header)
- * @param src the source IPv6 address to send from (if src == IP6_ADDR_ANY, an
- *         IP address of the netif is selected and used as source address.
- *         if src == NULL, IP6_ADDR_ANY is used as source)
- * @param dest the destination IPv6 address to send the packet to
- * @param hl the Hop Limit value to be set in the IPv6 header
- * @param tc the Traffic Class value to be set in the IPv6 header
- * @param nexth the Next Header to be set in the IPv6 header
- * @param netif_hint netif output hint pointer set to netif->hint before
- *        calling ip_output_if()
- *
- * @return ERR_RTE if no route is found
- *         see ip_output_if() for more return values
- */
-err_t
-ip6_output_hinted(struct rte_mbuf *p, const ip6_addr_t *src,
-		  const ip6_addr_t *dest, u8_t hl, u8_t tc, u8_t nexth,
-		  struct netif_hint *netif_hint)
-{
-	struct netif *netif;
-	struct dpip_ip6_hdr *ip6hdr;
-	ip6_addr_t src_addr, dest_addr;
-	err_t err;
-
-	DPIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
-
-	if (dest != DPIP_IP_HDRINCL) {
-		netif = ip6_route(src, dest);
-	} else {
-		/* IP header included in p, read addresses. */
-		ip6hdr = rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
-		ip6_addr_copy_from_packed(src_addr, ip6hdr->src);
-		ip6_addr_copy_from_packed(dest_addr, ip6hdr->dest);
-		netif = ip6_route(&src_addr, &dest_addr);
-		dest = &dest_addr;
-	}
-
-	if (netif == NULL) {
-		DPIP_DEBUGF(IP6_DEBUG,
-			    ("ip6_output: no route for %" X16_F ":%" X16_F ":%"
-			     X16_F ":%" X16_F ":%" X16_F ":%" X16_F ":%" X16_F
-			     ":%" X16_F "\n", IP6_ADDR_BLOCK1(dest),
-			     IP6_ADDR_BLOCK2(dest), IP6_ADDR_BLOCK3(dest),
-			     IP6_ADDR_BLOCK4(dest), IP6_ADDR_BLOCK5(dest),
-			     IP6_ADDR_BLOCK6(dest), IP6_ADDR_BLOCK7(dest),
-			     IP6_ADDR_BLOCK8(dest)));
-		IP6_STATS_INC(ip6.rterr);
-		return ERR_RTE;
-	}
-
-	NETIF_SET_HINTS(netif, netif_hint);
-	err = ip6_output_if(p, src, dest, hl, tc, nexth, netif);
-	NETIF_RESET_HINTS(netif);
-
+	ip_set_current_input(NULL);	/* valid inside callbacks only */
 	return err;
 }
-#endif /* DPIP_NETIF_USE_HINTS */
-
-#if IP6_DEBUG
-/* Print an IPv6 header by using DPIP_DEBUGF
- * @param p an IPv6 packet, p->payload pointing to the IPv6 header
- */
-void ip6_debug_print(struct rte_mbuf *p)
-{
-	struct dpip_ip6_hdr *ip6hdr =
-	    rte_pktmbuf_mtod(p, struct dpip_ip6_hdr *);
-
-	DPIP_DEBUGF(IP6_DEBUG, ("IPv6 header:\n"));
-	DPIP_DEBUGF(IP6_DEBUG, ("+-------------------------------+\n"));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("| %2" U16_F " |  %3" U16_F "  |      %7" U32_F
-		     "     | (ver, class, flow)\n", IP6H_V(ip6hdr),
-		     IP6H_TC(ip6hdr), IP6H_FL(ip6hdr)));
-	DPIP_DEBUGF(IP6_DEBUG, ("+-------------------------------+\n"));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("|     %5" U16_F "     |  %3" U16_F "  |  %3" U16_F
-		     "  | (plen, nexth, hopl)\n", IP6H_PLEN(ip6hdr),
-		     IP6H_NEXTH(ip6hdr), IP6H_HOPLIM(ip6hdr)));
-	DPIP_DEBUGF(IP6_DEBUG, ("+-------------------------------+\n"));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("|  %4" X32_F " |  %4" X32_F " |  %4" X32_F " |  %4" X32_F
-		     " | (src)\n", IP6_ADDR_BLOCK1(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK2(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK3(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK4(&(ip6hdr->src))));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("|  %4" X32_F " |  %4" X32_F " |  %4" X32_F " |  %4" X32_F
-		     " |\n", IP6_ADDR_BLOCK5(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK6(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK7(&(ip6hdr->src)),
-		     IP6_ADDR_BLOCK8(&(ip6hdr->src))));
-	DPIP_DEBUGF(IP6_DEBUG, ("+-------------------------------+\n"));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("|  %4" X32_F " |  %4" X32_F " |  %4" X32_F " |  %4" X32_F
-		     " | (dest)\n", IP6_ADDR_BLOCK1(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK2(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK3(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK4(&(ip6hdr->dest))));
-	DPIP_DEBUGF(IP6_DEBUG,
-		    ("|  %4" X32_F " |  %4" X32_F " |  %4" X32_F " |  %4" X32_F
-		     " |\n", IP6_ADDR_BLOCK5(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK6(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK7(&(ip6hdr->dest)),
-		     IP6_ADDR_BLOCK8(&(ip6hdr->dest))));
-	DPIP_DEBUGF(IP6_DEBUG, ("+-------------------------------+\n"));
-}
-#endif /* IP6_DEBUG */

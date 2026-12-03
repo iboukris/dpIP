@@ -44,15 +44,12 @@
 
 #include "dpip/opt.h"
 
-#if DPIP_ARP || DPIP_ETHERNET	/* don't build if not configured for use in opts.h */
-
 #include "dpip/pbuf.h"
 #include "dpip/ip4_addr.h"
 #include "dpip/netif.h"
 #include "dpip/ip4.h"
 #include "dpip/prot/ethernet.h"
 
-#if DPIP_ARP			/* don't build if not configured for use in opts.h */
 #include "dpip/prot/etharp.h"
 
 #ifdef __cplusplus
@@ -62,7 +59,6 @@ extern "C" {
 /** 1 seconds period */
 #define ARP_TMR_INTERVAL 1000
 
-#if ARP_QUEUEING
 /** struct for queueing outgoing packets for unknown address
   * defined here to be accessed by memp.h
   */
@@ -70,18 +66,12 @@ struct etharp_q_entry {
 	struct etharp_q_entry *next;
 	struct rte_mbuf *p;
 };
-#endif				/* ARP_QUEUEING */
 
-#define etharp_init()		/* Compatibility define, no init needed. */
 void etharp_tmr(void);
 ssize_t etharp_find_addr(struct netif *netif, const ip4_addr_t * ipaddr,
 			 struct eth_addr **eth_ret, const ip4_addr_t ** ip_ret);
-int etharp_get_entry(size_t i, ip4_addr_t ** ipaddr, struct netif **netif,
-		     struct eth_addr **eth_ret);
 err_t etharp_output(struct netif *netif, struct rte_mbuf *q,
 		    const ip4_addr_t * ipaddr);
-err_t etharp_query(struct netif *netif, const ip4_addr_t * ipaddr,
-		   struct rte_mbuf *q);
 err_t etharp_request(struct netif *netif, const ip4_addr_t * ipaddr);
 /** For Ethernet network interfaces, we might want to send "gratuitous ARP";
  *  this is an ARP packet sent by a node in order to spontaneously cause other
@@ -90,17 +80,9 @@ err_t etharp_request(struct netif *netif, const ip4_addr_t * ipaddr);
 #define etharp_gratuitous(netif) etharp_request((netif), netif_ip4_addr(netif))
 void etharp_cleanup_netif(struct netif *netif);
 
-#if ETHARP_SUPPORT_STATIC_ENTRIES
-err_t etharp_add_static_entry(const ip4_addr_t * ipaddr,
-			      struct eth_addr *ethaddr);
-err_t etharp_remove_static_entry(const ip4_addr_t * ipaddr);
-#endif				/* ETHARP_SUPPORT_STATIC_ENTRIES */
-
 void etharp_input(struct rte_mbuf *p, struct netif *netif);
 
 #ifdef __cplusplus
 }
 #endif
-#endif				/* DPIP_ARP */
-#endif				/* DPIP_ARP || DPIP_ETHERNET */
 #endif				/* DPIP_HDR_NETIF_ETHARP_H */

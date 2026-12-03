@@ -38,6 +38,8 @@
 #define DPIP_HDR_PROT_ICMP_H
 
 #include "dpip/arch.h"
+#include <rte_icmp.h>
+#include <rte_ip.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,47 +54,12 @@ extern "C" {
 #define ICMP_PP  12		/* parameter problem */
 #define ICMP_TS  13		/* timestamp */
 #define ICMP_TSR 14		/* timestamp reply */
-#define ICMP_IRQ 15		/* information request */
-#define ICMP_IR  16		/* information reply */
-#define ICMP_AM  17		/* address mask request */
-#define ICMP_AMR 18		/* address mask reply */
 
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/bpstruct.h"
-#endif
-/** The standard ICMP header (unspecified 32 bit data) */
-PACK_STRUCT_BEGIN struct icmp_hdr {
-	PACK_STRUCT_FLD_8(u8_t type);
-	PACK_STRUCT_FLD_8(u8_t code);
-	PACK_STRUCT_FIELD(u16_t chksum);
-	PACK_STRUCT_FIELD(u32_t data);
-} PACK_STRUCT_STRUCT;
- PACK_STRUCT_END
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/epstruct.h"
-#endif
-/* Compatibility defines, old versions used to combine type and code to an u16_t */
-#define ICMPH_TYPE(hdr) ((hdr)->type)
-#define ICMPH_CODE(hdr) ((hdr)->code)
-#define ICMPH_TYPE_SET(hdr, t) ((hdr)->type = (t))
-#define ICMPH_CODE_SET(hdr, c) ((hdr)->code = (c))
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/bpstruct.h"
-#endif
-/** This is the standard ICMP header only that the u32_t data
- *  is split to two u16_t like ICMP echo needs it.
- */
- PACK_STRUCT_BEGIN struct icmp_echo_hdr {
-	PACK_STRUCT_FLD_8(u8_t type);
-	PACK_STRUCT_FLD_8(u8_t code);
-	PACK_STRUCT_FIELD(u16_t chksum);
-	PACK_STRUCT_FIELD(u16_t id);
-	PACK_STRUCT_FIELD(u16_t seqno);
-} PACK_STRUCT_STRUCT;
- PACK_STRUCT_END
-#ifdef PACK_STRUCT_USE_INCLUDES
-#include "arch/epstruct.h"
-#endif
+#define icmp_hdr rte_icmp_hdr
+#define icmp_echo_hdr rte_icmp_hdr
+
+#define ICMPH_TYPE_SET(hdr, t) ((hdr)->icmp_type = (t))
+
 #ifdef __cplusplus
 }
 #endif

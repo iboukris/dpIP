@@ -44,7 +44,6 @@
 #include "dpip/prot/icmp.h"
 #include "dpip/ip.h"
 #include "dpip/icmp6.h"
-#include "dpip/icmp6.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,10 +77,9 @@ void icmp_input(struct rte_mbuf *p, struct netif *inp,
 		struct ip_data *ip_data_p);
 void icmp_dest_unreach(struct rte_mbuf *p, enum icmp_dur_type t);
 void icmp_time_exceeded(struct rte_mbuf *p, enum icmp_te_type t);
+/* Destination unreachable / fragmentation needed with the next-hop MTU. */
+void icmp_frag_needed(struct rte_mbuf *p, u16_t mtu);
 
-#define icmp_port_unreach(isipv6, pbuf) ((isipv6) ? \
-                                         icmp6_dest_unreach(pbuf, ICMP6_DUR_PORT) : \
-                                         icmp_dest_unreach(pbuf, ICMP_DUR_PORT))
 #ifdef __cplusplus
 }
 #endif

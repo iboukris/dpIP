@@ -51,29 +51,12 @@
 #include "dpip/nd6.h"
 #include "dpip/ip.h"
 #include "dpip/stats.h"
+#include "dpip/ethernet.h"
 
 #include <string.h>
 
-#if !DPIP_ICMP6_DATASIZE || (DPIP_ICMP6_DATASIZE > (IP6_MIN_MTU_LENGTH - IP6_HLEN - ICMP6_HLEN))
-#undef DPIP_ICMP6_DATASIZE
-#define DPIP_ICMP6_DATASIZE   (IP6_MIN_MTU_LENGTH - IP6_HLEN - ICMP6_HLEN)
-#endif
-
-/* Forward declarations */
 static void icmp6_send_response(struct rte_mbuf *p, struct ip_data *ip_data_p,
 				u8_t code, u32_t data, u8_t type);
-static void icmp6_send_response_with_addrs(struct rte_mbuf *p, u8_t code,
-					   u32_t data, u8_t type,
-					   const ip6_addr_t * src_addr,
-					   const ip6_addr_t * dest_addr);
-static void icmp6_send_response_with_addrs_and_netif(struct rte_mbuf *p,
-						     u8_t code, u32_t data,
-						     u8_t type,
-						     const ip6_addr_t *
-						     src_addr,
-						     const ip6_addr_t *
-						     dest_addr,
-						     struct netif *netif);
 
 /**
  * Process an input ICMPv6 message. Called by ip6_input.
@@ -87,14 +70,14 @@ static void icmp6_send_response_with_addrs_and_netif(struct rte_mbuf *p,
 void
 icmp6_input(struct rte_mbuf *p, struct netif *inp, struct ip_data *ip_data_p)
 {
-	struct icmp6_hdr *icmp6hdr;
+	struct rte_icmp_hdr *icmp6hdr;
 	struct rte_mbuf *r;
 	const ip6_addr_t *reply_src;
 
 	ICMP6_STATS_INC(icmp6.recv);
 
 	/* Check that ICMPv6 header fits in payload */
-	if (rte_pktmbuf_data_len(p) < sizeof(struct icmp6_hdr)) {
+	if (rte_pktmbuf_data_len(p) < ICMP6_HLEN) {
 		/* drop short packets */
 		rte_pktmbuf_free(p);
 		ICMP6_STATS_INC(icmp6.lenerr);
@@ -102,107 +85,105 @@ icmp6_input(struct rte_mbuf *p, struct netif *inp, struct ip_data *ip_data_p)
 		return;
 	}
 
-	icmp6hdr = rte_pktmbuf_mtod(p, struct icmp6_hdr *);
+	icmp6hdr = rte_pktmbuf_mtod(p, struct rte_icmp_hdr *);
 
-#if CHECKSUM_CHECK_ICMP6
-	IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_ICMP6) {
-		if (ip6_chksum_pseudo
-		    (p, IP6_NEXTH_ICMP6, rte_pktmbuf_pkt_len(p),
-		     ip6_current_src_addr(ip_data_p),
-		     ip6_current_dest_addr(ip_data_p)) != 0) {
-			/* Checksum failed */
-			rte_pktmbuf_free(p);
-			ICMP6_STATS_INC(icmp6.chkerr);
-			ICMP6_STATS_INC(icmp6.drop);
-			return;
-		}
+	if (ip6_chksum_pseudo
+	    (p, IP6_NEXTH_ICMP6, rte_pktmbuf_pkt_len(p),
+	     ip6_current_src_addr(ip_data_p),
+	     ip6_current_dest_addr(ip_data_p)) != 0) {
+		/* Checksum failed */
+		rte_pktmbuf_free(p);
+		ICMP6_STATS_INC(icmp6.chkerr);
+		ICMP6_STATS_INC(icmp6.drop);
+		return;
 	}
-#endif /* CHECKSUM_CHECK_ICMP6 */
 
-	switch (icmp6hdr->type) {
+	switch (icmp6hdr->icmp_type) {
 	case ICMP6_TYPE_NA:	/* Neighbor advertisement */
 	case ICMP6_TYPE_NS:	/* Neighbor solicitation */
 	case ICMP6_TYPE_RA:	/* Router advertisement */
 	case ICMP6_TYPE_RD:	/* Redirect */
+		/* RFC 6980 5: not with a Fragment header, which hides them
+		   from a switch's RA-Guard */
+		if (ip_data_p->current_ip6_fragmented) {
+			ICMP6_STATS_INC(icmp6.proterr);
+			ICMP6_STATS_INC(icmp6.drop);
+			break;
+		}
+		/* fall through */
 	case ICMP6_TYPE_PTB:	/* Packet too big */
 		nd6_input(p, ip_data_p, inp);
 		return;
 	case ICMP6_TYPE_RS:
-#if DPIP_IPV6_FORWARD
-		/* @todo implement router functionality */
-#endif
+		break;
+	case ICMP6_TYPE_DUR:
+	case ICMP6_TYPE_TE:
+	case ICMP6_TYPE_PP:
+	default:
+		if (icmp6hdr->icmp_type >= 128) {
+			/* unknown informational message */
+			ICMP6_STATS_INC(icmp6.proterr);
+			ICMP6_STATS_INC(icmp6.drop);
+			break;
+		}
+		/* an error message, known or not (RFC 4443 2.4(d)); quoted: the
+		   IPv6 header and 8 bytes of our datagram, an extension header in
+		   between is not followed */
+		if (rte_pktmbuf_data_len(p) >= ICMP6_HLEN + IP6_HLEN + 8) {
+			const struct dpip_ip6_hdr *qh =
+			    rte_pktmbuf_mtod_offset(p, const struct dpip_ip6_hdr *, ICMP6_HLEN);
+			const u16_t *ports =
+			    rte_pktmbuf_mtod_offset(p, const u16_t *, ICMP6_HLEN + IP6_HLEN);
+			ip_addr_t local, remote;
+
+			ip_addr_copy_from_ip6_packed(local, IP6HDR_SRC(qh));
+			ip_addr_copy_from_ip6_packed(remote, IP6HDR_DEST(qh));
+			ip6_addr_assign_zone(ip_2_ip6(&local), IP6_UNKNOWN, inp);
+			ip6_addr_assign_zone(ip_2_ip6(&remote), IP6_UNKNOWN, inp);
+			ip_icmp_unreach(&local, rte_be_to_cpu_16(ports[0]),
+					&remote, rte_be_to_cpu_16(ports[1]), IP6H_NEXTH(qh),
+					(u32_t)rte_be_to_cpu_16(ports[2]) << 16 |
+					rte_be_to_cpu_16(ports[3]),
+					icmp6hdr->icmp_type == ICMP6_TYPE_DUR &&
+					(icmp6hdr->icmp_code == ICMP6_DUR_PORT ||
+					 icmp6hdr->icmp_code == ICMP6_DUR_PROHIBITED));
+		}
 		break;
 	case ICMP6_TYPE_EREQ:
-#if !DPIP_MULTICAST_PING
-		/* multicast destination address? */
-		if (ip6_addr_ismulticast(ip6_current_dest_addr(ip_data_p))) {
-			/* drop */
-			rte_pktmbuf_free(p);
-			ICMP6_STATS_INC(icmp6.drop);
-			return;
-		}
-#endif /* DPIP_MULTICAST_PING */
-
-		/* Allocate reply. */
-		r = pbuf_alloc(PBUF_IP, rte_pktmbuf_pkt_len(p), PBUF_RAM);
-		if (r == NULL) {
-			/* drop */
-			rte_pktmbuf_free(p);
-			ICMP6_STATS_INC(icmp6.memerr);
-			return;
-		}
-
-		/* Copy echo request. */
-		if (pbuf_copy(r, p) != ERR_OK) {
-			/* drop */
-			rte_pktmbuf_free(p);
-			rte_pktmbuf_free(r);
-			ICMP6_STATS_INC(icmp6.err);
-			return;
-		}
+		/* :: is only a source for DAD; there is nobody to answer */
+		if (ip6_addr_isany(ip6_current_src_addr(ip_data_p)))
+			break;
+		/* The request becomes the reply in place: the headers in front
+		   of it are ours to overwrite, and it may be a chain. */
+		r = p;
 
 		/* Determine reply source IPv6 address. */
-#if DPIP_MULTICAST_PING
 		if (ip6_addr_ismulticast(ip6_current_dest_addr(ip_data_p))) {
 			reply_src =
 			    ip_2_ip6(ip6_select_source_address
 				     (inp, ip6_current_src_addr(ip_data_p)));
 			if (reply_src == NULL) {
-				/* drop */
-				rte_pktmbuf_free(p);
-				rte_pktmbuf_free(r);
 				ICMP6_STATS_INC(icmp6.rterr);
-				return;
+				break;
 			}
 		} else
-#endif /* DPIP_MULTICAST_PING */
 		{
 			reply_src = ip6_current_dest_addr(ip_data_p);
 		}
 
 		/* Set fields in reply. */
-		rte_pktmbuf_mtod(r, struct icmp6_echo_hdr *)->type =
+		rte_pktmbuf_mtod(r, struct rte_icmp_hdr *)->icmp_type =
 		    ICMP6_TYPE_EREP;
-		rte_pktmbuf_mtod(r, struct icmp6_echo_hdr *)->chksum = 0;
-#if CHECKSUM_GEN_ICMP6
-		IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_GEN_ICMP6) {
-			rte_pktmbuf_mtod(r, struct icmp6_echo_hdr *)->chksum =
-			    ip6_chksum_pseudo(r, IP6_NEXTH_ICMP6,
-					      rte_pktmbuf_pkt_len(r), reply_src,
-					      ip6_current_src_addr(ip_data_p));
-		}
-#endif /* CHECKSUM_GEN_ICMP6 */
+		rte_pktmbuf_mtod(r, struct rte_icmp_hdr *)->icmp_cksum = 0;
+		rte_pktmbuf_mtod(r, struct rte_icmp_hdr *)->icmp_cksum =
+		    ip6_chksum_pseudo(r, IP6_NEXTH_ICMP6,
+				      rte_pktmbuf_pkt_len(r), reply_src,
+				      ip6_current_src_addr(ip_data_p));
 
 		/* Send reply. */
 		ICMP6_STATS_INC(icmp6.xmit);
 		ip6_output_if(r, reply_src, ip6_current_src_addr(ip_data_p),
 			      DPIP_ICMP6_HL, 0, IP6_NEXTH_ICMP6, inp);
-		rte_pktmbuf_free(r);
-
-		break;
-	default:
-		ICMP6_STATS_INC(icmp6.proterr);
-		ICMP6_STATS_INC(icmp6.drop);
 		break;
 	}
 
@@ -260,30 +241,6 @@ icmp6_time_exceeded(struct rte_mbuf *p, struct ip_data *ip_data_p,
 }
 
 /**
- * Send an icmpv6 'time exceeded' packet, with explicit source and destination
- * addresses.
- *
- * This function may be used to send a response sometime after receiving the
- * packet for which this response is meant. The provided source and destination
- * addresses are used primarily to retain their zone information.
- *
- * @param p the input packet for which the 'time exceeded' should be sent,
- *          p->payload pointing to the IPv6 header
- * @param c ICMPv6 code for the time exceeded type
- * @param src_addr source address of the original packet, with zone information
- * @param dest_addr destination address of the original packet, with zone
- *                  information
- */
-void
-icmp6_time_exceeded_with_addrs(struct rte_mbuf *p, enum icmp6_te_code c,
-			       const ip6_addr_t *src_addr,
-			       const ip6_addr_t *dest_addr)
-{
-	icmp6_send_response_with_addrs(p, c, 0, ICMP6_TYPE_TE, src_addr,
-				       dest_addr);
-}
-
-/**
  * Send an icmpv6 'parameter problem' packet.
  *
  * This function must be used only in direct response to a packet that is being
@@ -299,10 +256,20 @@ void
 icmp6_param_problem(struct rte_mbuf *p, struct ip_data *ip_data_p,
 		    enum icmp6_pp_code c, const void *pointer)
 {
-	u32_t pointer_u32 =
-	    (u32_t) ((const u8_t *)pointer -
-		     (const u8_t *)ip6_current_header(ip_data_p));
+	const u8_t *hdr = (const u8_t *)ip6_current_header(ip_data_p);
+	const u8_t *data = rte_pktmbuf_mtod(p, const u8_t *);
+	u32_t pointer_u32 = (u32_t)((const u8_t *)pointer - hdr);
+	u16_t walked;
+
+	/* The caller's header walk may have moved p past the IPv6 header;
+	   the quote starts at it, which is what the pointer counts from. */
+	if (hdr < (const u8_t *)p->buf_addr || hdr > data)
+		return;
+	walked = (u16_t)(data - hdr);
+	if (rte_pktmbuf_prepend(p, walked) == NULL)
+		return;
 	icmp6_send_response(p, ip_data_p, c, pointer_u32, ICMP6_TYPE_PP);
+	rte_pktmbuf_adj(p, walked);
 }
 
 /**
@@ -321,9 +288,23 @@ icmp6_send_response(struct rte_mbuf *p, struct ip_data *ip_data_p,
 {
 	const struct ip6_addr *reply_src, *reply_dest;
 	struct netif *netif = ip_current_netif(ip_data_p);
+	struct rte_mbuf *q;
+	struct rte_icmp_hdr *icmp6hdr;
+	u16_t datalen = RTE_MIN(rte_pktmbuf_pkt_len(p),
+				(unsigned)(IP6_MIN_MTU_LENGTH - IP6_HLEN - ICMP6_HLEN));
 
 	DPIP_ASSERT("icmpv6 packet not a direct response", netif != NULL);
 	reply_dest = ip6_current_src_addr(ip_data_p);
+	/* RFC 4443 2.4(e): no error about a link-layer broadcast or multicast,
+	   or a packet to a multicast address (but for Packet Too Big, and
+	   Parameter Problem code 2, which an option's action bits ask for even
+	   then: RFC 8200 4.2), nor to a source that names no single node */
+	if (((ethernet_rx_broadcast ||
+	      ip6_addr_ismulticast(ip6_current_dest_addr(ip_data_p))) &&
+	     type != ICMP6_TYPE_PTB &&
+	     !(type == ICMP6_TYPE_PP && code == ICMP6_PP_OPTION)) ||
+	    ip6_addr_isany(reply_dest) || ip6_addr_ismulticast(reply_dest))
+		return;
 
 	/* Select an address to use as source. */
 	reply_src = ip_2_ip6(ip6_select_source_address(netif, reply_dest));
@@ -331,85 +312,11 @@ icmp6_send_response(struct rte_mbuf *p, struct ip_data *ip_data_p,
 		ICMP6_STATS_INC(icmp6.rterr);
 		return;
 	}
-	icmp6_send_response_with_addrs_and_netif(p, code, data, type, reply_src,
-						 reply_dest, netif);
-}
-
-/**
- * Send an ICMPv6 packet in response to an incoming packet.
- *
- * Call this function if the packet is NOT sent as a direct response to an
- * incoming packet, but rather sometime later (e.g. for a fragment reassembly
- * timeout). The caller must provide the zoned source and destination addresses
- * from the original packet with the src_addr and dest_addr parameters. The
- * reason for this approach is that while the addresses themselves are part of
- * the original packet, their zone information is not, thus possibly resulting
- * in a link-local response being sent over the wrong link.
- *
- * @param p the input packet for which the response should be sent,
- *          p->payload pointing to the IPv6 header
- * @param code Code of the ICMPv6 header
- * @param data Additional 32-bit parameter in the ICMPv6 header
- * @param type Type of the ICMPv6 header
- * @param src_addr original source address
- * @param dest_addr original destination address
- */
-static void
-icmp6_send_response_with_addrs(struct rte_mbuf *p, u8_t code, u32_t data,
-			       u8_t type, const ip6_addr_t *src_addr,
-			       const ip6_addr_t *dest_addr)
-{
-	const struct ip6_addr *reply_src, *reply_dest;
-	struct netif *netif;
-
-	/* Get the destination address and netif for this ICMP message. */
-	DPIP_ASSERT("must provide both source and destination",
-		    src_addr != NULL);
-	DPIP_ASSERT("must provide both source and destination",
-		    dest_addr != NULL);
-
-	/* Special case, as ip6_current_xxx is either NULL, or points
-	   to a different packet than the one that expired. */
-	IP6_ADDR_ZONECHECK(src_addr);
-	IP6_ADDR_ZONECHECK(dest_addr);
-	/* Swap source and destination for the reply. */
-	reply_dest = src_addr;
-	reply_src = dest_addr;
-	netif = ip6_route(reply_src, reply_dest);
-	if (netif == NULL) {
-		ICMP6_STATS_INC(icmp6.rterr);
+	if (!ip_icmp_error_allowed())
 		return;
-	}
-	icmp6_send_response_with_addrs_and_netif(p, code, data, type, reply_src,
-						 reply_dest, netif);
-}
-
-/**
- * Send an ICMPv6 packet (with srd/dst address and netif given).
- *
- * @param p the input packet for which the response should be sent,
- *          p->payload pointing to the IPv6 header
- * @param code Code of the ICMPv6 header
- * @param data Additional 32-bit parameter in the ICMPv6 header
- * @param type Type of the ICMPv6 header
- * @param reply_src source address of the packet to send
- * @param reply_dest destination address of the packet to send
- * @param netif netif to send the packet
- */
-static void
-icmp6_send_response_with_addrs_and_netif(struct rte_mbuf *p, u8_t code,
-					 u32_t data, u8_t type,
-					 const ip6_addr_t *reply_src,
-					 const ip6_addr_t *reply_dest,
-					 struct netif *netif)
-{
-	struct rte_mbuf *q;
-	struct icmp6_hdr *icmp6hdr;
-	u16_t datalen =
-	    RTE_MIN(rte_pktmbuf_pkt_len(p), (unsigned)DPIP_ICMP6_DATASIZE);
 
 	/* ICMPv6 header + datalen (as much of the offending packet as possible) */
-	q = pbuf_alloc(PBUF_IP, sizeof(struct icmp6_hdr) + datalen, PBUF_RAM);
+	q = pbuf_alloc(ICMP6_HLEN + datalen);
 	if (q == NULL) {
 		DPIP_DEBUGF(ICMP_DEBUG,
 			    ("icmp_time_exceeded: failed to allocate pbuf for ICMPv6 packet.\n"));
@@ -417,26 +324,24 @@ icmp6_send_response_with_addrs_and_netif(struct rte_mbuf *p, u8_t code,
 		return;
 	}
 	DPIP_ASSERT("check that first pbuf can hold icmp6 header",
-		    (rte_pktmbuf_data_len(p) >= (sizeof(struct icmp6_hdr))));
+		    (rte_pktmbuf_data_len(q) >= (ICMP6_HLEN)));
 
-	icmp6hdr = rte_pktmbuf_mtod(q, struct icmp6_hdr *);
-	icmp6hdr->type = type;
-	icmp6hdr->code = code;
-	icmp6hdr->data = dpip_htonl(data);
+	icmp6hdr = rte_pktmbuf_mtod(q, struct rte_icmp_hdr *);
+	icmp6hdr->icmp_type = type;
+	icmp6hdr->icmp_code = code;
+	/* the 32-bit field after the checksum (MTU, pointer, or unused) */
+	icmp6hdr->icmp_ident = rte_cpu_to_be_16((u16_t)(data >> 16));
+	icmp6hdr->icmp_seq_nb = rte_cpu_to_be_16((u16_t)data);
 
 	/* copy fields from original packet */
-	pbuf_copy_partial_pbuf(q, p, datalen, sizeof(struct icmp6_hdr));
+	pbuf_copy_partial(p, icmp6hdr + 1, datalen, 0);
 
 	/* calculate checksum */
-	icmp6hdr->chksum = 0;
-#if CHECKSUM_GEN_ICMP6
-	IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_ICMP6) {
-		icmp6hdr->chksum =
-		    ip6_chksum_pseudo(q, IP6_NEXTH_ICMP6,
-				      rte_pktmbuf_pkt_len(p), reply_src,
-				      reply_dest);
-	}
-#endif /* CHECKSUM_GEN_ICMP6 */
+	icmp6hdr->icmp_cksum = 0;
+	icmp6hdr->icmp_cksum =
+	    ip6_chksum_pseudo(q, IP6_NEXTH_ICMP6,
+			      rte_pktmbuf_pkt_len(q), reply_src,
+			      reply_dest);
 
 	ICMP6_STATS_INC(icmp6.xmit);
 	ip6_output_if(q, reply_src, reply_dest, DPIP_ICMP6_HL, 0,

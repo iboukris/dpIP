@@ -43,309 +43,62 @@
 #include "dpip/opt.h"
 
 #include "dpip/ip_addr.h"
-#include "dpip/def.h"
 #include "dpip/netif.h"
 
 #include <string.h>
+#include <arpa/inet.h>
 
-#include "dpip/ip4_addr.h"	/* for ip6addr_aton to handle IPv4-mapped addresses */
+#include "dpip/ip4_addr.h"
 
 /* used by IP6_ADDR_ANY(6) in ip6_addr.h */
 const ip_addr_t ip6_addr_any = IPADDR6_INIT(0ul, 0ul, 0ul, 0ul);
 
-#define dpip_xchar(i)        ((char)((i) < 10 ? '0' + (i) : 'A' + (i) - 10))
-
-/**
- * Check whether "cp" is a valid ascii representation
- * of an IPv6 address and convert to a binary address.
- * Returns 1 if the address is valid, 0 if not.
- *
- * @param cp IPv6 address in ascii representation (e.g. "FF01::1")
- * @param addr pointer to which to save the ip address in network order
- * @return 1 if cp could be converted to addr, 0 on failure
- */
 int ip6addr_aton(const char *cp, ip6_addr_t *addr)
 {
-	u32_t addr_index, zero_blocks, current_block_index, current_block_value;
-	const char *s;
-	int check_ipv4_mapped = 0;
+	ip6_addr_t tmp_addr;
+	const char *percent;
+	const char *addr_str = cp;
+	char scope_stripped[INET6_ADDRSTRLEN];
 
-	/* Count the number of colons, to count the number of blocks in a "::" sequence
-	   zero_blocks may be 1 even if there are no :: sequences */
-	zero_blocks = 8;
-	for (s = cp; *s != 0; s++) {
-		if (*s == ':') {
-			zero_blocks--;
-		} else if (*s == '.') {
-			if ((zero_blocks == 5) || (zero_blocks == 2)) {
-				check_ipv4_mapped = 1;
-				/* last block could be the start of an IPv4 address */
-				zero_blocks--;
-			} else {
-				/* invalid format */
-				return 0;
-			}
-			break;
-		} else if (!dpip_isxdigit(*s)) {
-			break;
+	percent = strchr(cp, '%');
+	if (percent) {
+		size_t addrlen = (size_t)(percent - cp);
+		if (addrlen >= sizeof(scope_stripped)) {
+			return 0;
 		}
+		memcpy(scope_stripped, cp, addrlen);
+		scope_stripped[addrlen] = '\0';
+		addr_str = scope_stripped;
 	}
 
-	/* parse each block */
-	addr_index = 0;
-	current_block_index = 0;
-	current_block_value = 0;
-	for (s = cp; *s != 0; s++) {
-		if (*s == ':') {
-			if (addr) {
-				if (current_block_index & 0x1) {
-					addr->addr[addr_index++] |=
-					    current_block_value;
-				} else {
-					addr->addr[addr_index] =
-					    current_block_value << 16;
-				}
-			}
-			current_block_index++;
-			if (check_ipv4_mapped) {
-				if (current_block_index == 6) {
-					ip4_addr_t ip4;
-					int ret = ip4addr_aton(s + 1, &ip4);
-					if (ret) {
-						if (addr) {
-							addr->addr[3] =
-							    dpip_htonl(ip4.
-								       addr);
-							current_block_index++;
-							goto fix_byte_order_and_return;
-						}
-						return 1;
-					}
-				}
-			}
-			current_block_value = 0;
-			if (current_block_index > 7) {
-				/* address too long! */
-				return 0;
-			}
-			if (s[1] == ':') {
-				if (s[2] == ':') {
-					/* invalid format: three successive colons */
-					return 0;
-				}
-				s++;
-				/* "::" found, set zeros */
-				while (zero_blocks > 0) {
-					zero_blocks--;
-					if (current_block_index & 0x1) {
-						addr_index++;
-					} else {
-						if (addr) {
-							addr->addr[addr_index] =
-							    0;
-						}
-					}
-					current_block_index++;
-					if (current_block_index > 7) {
-						/* address too long! */
-						return 0;
-					}
-				}
-			}
-		} else if (dpip_isxdigit(*s)) {
-			/* add current digit */
-			current_block_value = (current_block_value << 4) +
-			    (dpip_isdigit(*s) ? (u32_t) (*s - '0') :
-			     (u32_t) (10 +
-				      (dpip_islower(*s) ? *s - 'a' : *s -
-				       'A')));
-		} else {
-			/* unexpected digit, space? CRLF? */
-			break;
-		}
+	if (!addr) {
+		addr = &tmp_addr;
 	}
 
-	if (addr) {
-		if (current_block_index & 0x1) {
-			addr->addr[addr_index++] |= current_block_value;
-		} else {
-			addr->addr[addr_index] = current_block_value << 16;
-		}
- fix_byte_order_and_return:
-		/* convert to network byte order. */
-		for (addr_index = 0; addr_index < 4; addr_index++) {
-			addr->addr[addr_index] =
-			    dpip_htonl(addr->addr[addr_index]);
-		}
-
-		ip6_addr_clear_zone(addr);
-#if DPIP_IPV6_SCOPES
-		if (*s == '%') {
-			const char *scopestr = s + 1;
-			if (*scopestr) {
-				struct netif *netif = netif_find(scopestr);
-				if (netif) {
-					ip6_addr_assign_zone(addr, IP6_UNKNOWN,
-							     netif);
-				}
-			}
-		}
-#endif
-	}
-
-	if (current_block_index != 7) {
+	if (inet_pton(AF_INET6, addr_str, addr) != 1) {
 		return 0;
 	}
 
+	ip6_addr_clear_zone(addr);
+	if (percent && percent[1]) {
+		struct netif *netif = netif_find(percent + 1);
+		if (netif) {
+			ip6_addr_assign_zone(addr, IP6_UNKNOWN, netif);
+		}
+	}
 	return 1;
 }
 
-/**
- * Convert numeric IPv6 address into ASCII representation.
- * returns ptr to static buffer; not reentrant!
- *
- * @param addr ip6 address in network order to convert
- * @return pointer to a global static (!) buffer that holds the ASCII
- *         representation of addr
- */
 char *ip6addr_ntoa(const ip6_addr_t *addr)
 {
-	static char str[40];
-	return ip6addr_ntoa_r(addr, str, 40);
+	static __thread char str[INET6_ADDRSTRLEN];
+	return ip6addr_ntoa_r(addr, str, INET6_ADDRSTRLEN);
 }
 
-/**
- * Same as ipaddr_ntoa, but reentrant since a user-supplied buffer is used.
- *
- * @param addr ip6 address in network order to convert
- * @param buf target buffer where the string is stored
- * @param buflen length of buf
- * @return either pointer to buf which now holds the ASCII
- *         representation of addr or NULL if buf was too small
- */
 char *ip6addr_ntoa_r(const ip6_addr_t *addr, char *buf, int buflen)
 {
-	u32_t current_block_index, current_block_value, next_block_value;
-	s32_t i;
-	u8_t zero_flag, empty_block_flag;
-
-	if (ip6_addr_isipv4mappedipv6(addr)) {
-		/* This is an IPv4 mapped address */
-		ip4_addr_t addr4;
-		char *ret;
-#define IP4MAPPED_HEADER "::FFFF:"
-		char *buf_ip4 = buf + sizeof(IP4MAPPED_HEADER) - 1;
-		int buflen_ip4 = buflen - sizeof(IP4MAPPED_HEADER) + 1;
-		if (buflen < (int)sizeof(IP4MAPPED_HEADER)) {
-			return NULL;
-		}
-		memcpy(buf, IP4MAPPED_HEADER, sizeof(IP4MAPPED_HEADER));
-		addr4.addr = addr->addr[3];
-		ret = ip4addr_ntoa_r(&addr4, buf_ip4, buflen_ip4);
-		if (ret != buf_ip4) {
-			return NULL;
-		}
-		return buf;
+	if (inet_ntop(AF_INET6, addr, buf, (socklen_t)buflen) == NULL) {
+		return NULL;
 	}
-	i = 0;
-	empty_block_flag = 0;	/* used to indicate a zero chain for "::' */
-
-	for (current_block_index = 0; current_block_index < 8;
-	     current_block_index++) {
-		/* get the current 16-bit block */
-		current_block_value =
-		    dpip_htonl(addr->addr[current_block_index >> 1]);
-		if ((current_block_index & 0x1) == 0) {
-			current_block_value = current_block_value >> 16;
-		}
-		current_block_value &= 0xffff;
-
-		/* Check for empty block. */
-		if (current_block_value == 0) {
-			if (current_block_index == 7 && empty_block_flag == 1) {
-				/* special case, we must render a ':' for the last block. */
-				buf[i++] = ':';
-				if (i >= buflen) {
-					return NULL;
-				}
-				break;
-			}
-			if (empty_block_flag == 0) {
-				/* generate empty block "::", but only if more than one contiguous zero block,
-				 * according to current formatting suggestions RFC 5952. */
-				next_block_value =
-				    dpip_htonl(addr->
-					       addr[(current_block_index +
-						     1) >> 1]);
-				if ((current_block_index & 0x1) == 0x01) {
-					next_block_value =
-					    next_block_value >> 16;
-				}
-				next_block_value &= 0xffff;
-				if (next_block_value == 0) {
-					empty_block_flag = 1;
-					buf[i++] = ':';
-					if (i >= buflen) {
-						return NULL;
-					}
-					continue;	/* move on to next block. */
-				}
-			} else if (empty_block_flag == 1) {
-				/* move on to next block. */
-				continue;
-			}
-		} else if (empty_block_flag == 1) {
-			/* Set this flag value so we don't produce multiple empty blocks. */
-			empty_block_flag = 2;
-		}
-
-		if (current_block_index > 0) {
-			buf[i++] = ':';
-			if (i >= buflen) {
-				return NULL;
-			}
-		}
-
-		if ((current_block_value & 0xf000) == 0) {
-			zero_flag = 1;
-		} else {
-			buf[i++] =
-			    dpip_xchar(((current_block_value & 0xf000) >> 12));
-			zero_flag = 0;
-			if (i >= buflen) {
-				return NULL;
-			}
-		}
-
-		if (((current_block_value & 0xf00) == 0) && (zero_flag)) {
-			/* do nothing */
-		} else {
-			buf[i++] =
-			    dpip_xchar(((current_block_value & 0xf00) >> 8));
-			zero_flag = 0;
-			if (i >= buflen) {
-				return NULL;
-			}
-		}
-
-		if (((current_block_value & 0xf0) == 0) && (zero_flag)) {
-			/* do nothing */
-		} else {
-			buf[i++] =
-			    dpip_xchar(((current_block_value & 0xf0) >> 4));
-			zero_flag = 0;
-			if (i >= buflen) {
-				return NULL;
-			}
-		}
-
-		buf[i++] = dpip_xchar((current_block_value & 0xf));
-		if (i >= buflen) {
-			return NULL;
-		}
-	}
-
-	buf[i] = 0;
-
 	return buf;
 }

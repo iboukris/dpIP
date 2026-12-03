@@ -60,9 +60,6 @@ void icmp6_packet_too_big(struct rte_mbuf *p, struct ip_data *ip_data_p,
 			  u32_t mtu);
 void icmp6_time_exceeded(struct rte_mbuf *p, struct ip_data *ip_data_p,
 			 enum icmp6_te_code c);
-void icmp6_time_exceeded_with_addrs(struct rte_mbuf *p, enum icmp6_te_code c,
-				    const ip6_addr_t * src_addr,
-				    const ip6_addr_t * dest_addr);
 void icmp6_param_problem(struct rte_mbuf *p, struct ip_data *ip_data_p,
 			 enum icmp6_pp_code c, const void *pointer);
 

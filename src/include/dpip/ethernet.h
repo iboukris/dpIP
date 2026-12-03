@@ -51,16 +51,16 @@
 extern "C" {
 #endif
 
-#if DPIP_ARP || DPIP_ETHERNET
-
 err_t ethernet_input(struct rte_mbuf *p, struct netif *netif);
+/* The frame ethernet_input is processing was a link-layer broadcast or
+   multicast (0 outside it); such frames are not forwarded or answered
+   with ICMP errors. */
+extern __thread u8_t ethernet_rx_broadcast;
 err_t ethernet_output(struct netif *netif, struct rte_mbuf *p,
 		      const struct eth_addr *src, const struct eth_addr *dst,
 		      u16_t eth_type);
 
 extern const struct eth_addr ethbroadcast, ethzero;
-
-#endif				/* DPIP_ARP || DPIP_ETHERNET */
 
 #ifdef __cplusplus
 }

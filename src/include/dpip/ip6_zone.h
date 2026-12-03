@@ -48,7 +48,6 @@
  * using macros in this file. This policy considers link-local unicast
  * addresses and (only) interface-local and link-local multicast addresses as
  * having a scope. For all these addresses, the zone is equal to the interface.
- * As shown below in this file, it is possible to implement a custom policy.
  */
 
 /*
@@ -98,8 +97,6 @@ extern "C" {
 /** Identifier for "no zone". */
 #define IP6_NO_ZONE 0
 
-#if DPIP_IPV6_SCOPES
-
 /** Zone initializer for static IPv6 address initialization, including comma. */
 #define IPADDR6_ZONE_INIT , IP6_NO_ZONE
 
@@ -121,8 +118,6 @@ extern "C" {
 /** Is the zone field of the given IPv6 address equal to the given zone index? (0/1) */
 #define ip6_addr_equals_zone(ip6addr, zone_idx) ((ip6addr)->zone == (zone_idx))
 
-/** @deprecated Renamed to @ref ip6_addr_zone_eq */
-#define ip6_addr_cmp_zone(addr1, addr2) ip6_addr_zone_eq(ip6addr1, ip6addr2)
 /** Are the zone fields of the given IPv6 addresses equal? (0/1)
  * This macro must only be used on IPv6 addresses of the same scope. */
 #define ip6_addr_zone_eq(ip6addr1, ip6addr2) ((ip6addr1)->zone == (ip6addr2)->zone)
@@ -141,20 +136,6 @@ enum dpip_ipv6_scope_type {
   /** Multicast */
 	IP6_MULTICAST = 2
 };
-
-/** IPV6_CUSTOM_SCOPES: together, the following three macro definitions,
- * @ref ip6_addr_has_scope, @ref ip6_addr_assign_zone, and
- * @ref ip6_addr_test_zone, completely define the dpIP scoping policy.
- * The definitions below implement the default policy from RFC 4007 Sec. 6.
- * Should an implementation desire to implement a different policy, it can
- * define IPV6_CUSTOM_SCOPES to 1 and supply its own definitions for the three
- * macros instead.
- */
-#ifndef IPV6_CUSTOM_SCOPES
-#define IPV6_CUSTOM_SCOPES 0
-#endif				/* !IPV6_CUSTOM_SCOPES */
-
-#if !IPV6_CUSTOM_SCOPES
 
 /**
  * Determine whether an IPv6 address has a constrained scope, and as such is
@@ -220,7 +201,6 @@ enum dpip_ipv6_scope_type {
 #define ip6_addr_test_zone(ip6addr, netif) \
     (ip6_addr_equals_zone((ip6addr), netif_get_index(netif)))
 
-#endif				/* !IPV6_CUSTOM_SCOPES */
 
 /** Does the given IPv6 address have a scope, and as such should also have a
  * zone to be meaningful, but does not actually have a zone? (0/1) */
@@ -254,45 +234,6 @@ enum dpip_ipv6_scope_type {
 /**
  * @}
  */
-
-#else				/* DPIP_IPV6_SCOPES */
-
-#define IPADDR6_ZONE_INIT
-#define ip6_addr_zone(ip6addr) (IP6_NO_ZONE)
-#define ip6_addr_has_zone(ip6addr) (0)
-#define ip6_addr_set_zone(ip6addr, zone_idx)
-#define ip6_addr_clear_zone(ip6addr)
-#define ip6_addr_copy_zone(ip6addr1, ip6addr2)
-#define ip6_addr_equals_zone(ip6addr, zone_idx) (1)
-#define ip6_addr_zone_eq(ip6addr1, ip6addr2) (1)
-#define IPV6_CUSTOM_SCOPES 0
-#define ip6_addr_has_scope(ip6addr, type) (0)
-#define ip6_addr_assign_zone(ip6addr, type, netif)
-#define ip6_addr_test_zone(ip6addr, netif) (1)
-#define ip6_addr_lacks_zone(ip6addr, type) (0)
-#define ip6_addr_select_zone(ip6addr, src)
-
-#endif				/* DPIP_IPV6_SCOPES */
-
-#if DPIP_IPV6_SCOPES && DPIP_IPV6_SCOPES_DEBUG
-
-/** Verify that the given IPv6 address is properly zoned. */
-#define IP6_ADDR_ZONECHECK(ip6addr) DPIP_ASSERT("IPv6 zone check failed", \
-    ip6_addr_has_scope(ip6addr, IP6_UNKNOWN) == ip6_addr_has_zone(ip6addr))
-
-/** Verify that the given IPv6 address is properly zoned for the given netif. */
-#define IP6_ADDR_ZONECHECK_NETIF(ip6addr, netif) DPIP_ASSERT("IPv6 netif zone check failed", \
-    ip6_addr_has_scope(ip6addr, IP6_UNKNOWN) ? \
-    (ip6_addr_has_zone(ip6addr) && \
-     (((netif) == NULL) || ip6_addr_test_zone((ip6addr), (netif)))) : \
-    !ip6_addr_has_zone(ip6addr))
-
-#else				/* DPIP_IPV6_SCOPES && DPIP_IPV6_SCOPES_DEBUG */
-
-#define IP6_ADDR_ZONECHECK(ip6addr)
-#define IP6_ADDR_ZONECHECK_NETIF(ip6addr, netif)
-
-#endif				/* DPIP_IPV6_SCOPES && DPIP_IPV6_SCOPES_DEBUG */
 
 #ifdef __cplusplus
 }

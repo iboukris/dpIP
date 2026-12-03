@@ -1,57 +1,53 @@
-/*
+/* SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2001-2003 Swedish Institute of Computer Science.
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without modification,
- * are permitted provided that the following conditions are met:
- *
- * 1. Redistributions of source code must retain the above copyright notice,
- *    this list of conditions and the following disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright notice,
- *    this list of conditions and the following disclaimer in the documentation
- *    and/or other materials provided with the distribution.
- * 3. The name of the author may not be used to endorse or promote products
- *    derived from this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
- * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
- * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
- * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
- * OF SUCH DAMAGE.
- *
- * This file is part of the dpIP TCP/IP stack.
- *
  * Author: Adam Dunkels <adam@sics.se>
- *
  */
 
 #include "dpip/debug.h"
+#include "dpip/sys.h"
 
-#include <string.h>
-#include <time.h>
+#include <errno.h>
+#include <sys/random.h>
+#include <rte_cycles.h>
+#include <rte_debug.h>
+#include <rte_reciprocal.h>
 
-#include "dpip/def.h"
-
-/*-----------------------------------------------------------------------------------*/
-/* Time */
-u32_t sys_now(void)
-{
-	struct timespec ts;
-	u32_t now;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	now = (u32_t) (ts.tv_sec * 1000L + ts.tv_nsec / 1000000L);
-	return now;
-}
-
-/*-----------------------------------------------------------------------------------*/
-/* Init */
+static __thread struct rte_reciprocal_u64 cycles_per_ms, cycles_per_us;
 
 void sys_init(void)
 {
+	cycles_per_ms = rte_reciprocal_value_u64(rte_get_timer_hz() / MS_PER_S);
+	cycles_per_us = rte_reciprocal_value_u64(rte_get_timer_hz() / US_PER_S);
+}
+
+uint64_t sys_now_us(void)
+{
+	return rte_reciprocal_divide_u64(rte_get_timer_cycles(), &cycles_per_us);
+}
+
+/* Dividing by cycles per millisecond rather than multiplying the cycle
+   count by 1000 first: that product overflows 64 bits after about 71 days
+   of uptime at 3 GHz, and the clock (TCP's TSval) would jump backwards. */
+u32_t sys_now(void)
+{
+	return (u32_t)rte_reciprocal_divide_u64(rte_get_timer_cycles(),
+						&cycles_per_ms);
+}
+
+/* Not arc4random(): before glibc 2.41's vDSO it is a syscall per call. */
+u32_t dpip_rand(void)
+{
+	static __thread u32_t pool[64];	/* 256 bytes: never a short read */
+	static __thread unsigned int n;
+
+	if (n == 0) {
+		ssize_t r;
+
+		while ((r = getrandom(pool, sizeof(pool), 0)) < 0 && errno == EINTR)
+			;
+		if (r != (ssize_t)sizeof(pool))
+			rte_panic("getrandom: %zd\n", r);
+		n = RTE_DIM(pool);
+	}
+	return pool[--n];
 }

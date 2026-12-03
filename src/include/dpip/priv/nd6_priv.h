@@ -54,7 +54,6 @@
 extern "C" {
 #endif
 
-#if DPIP_ND6_QUEUEING
 /** struct for queueing outgoing packets for unknown address
   * defined here to be accessed by memp.h
   */
@@ -62,7 +61,6 @@ struct nd6_q_entry {
 	struct nd6_q_entry *next;
 	struct rte_mbuf *p;
 };
-#endif				/* DPIP_ND6_QUEUEING */
 
 /** Struct for tables. */
 struct nd6_neighbor_cache_entry {
@@ -70,29 +68,25 @@ struct nd6_neighbor_cache_entry {
 	struct netif *netif;
 	u8_t lladdr[NETIF_MAX_HWADDR_LEN];
 	/*u32_t pmtu; */
-#if DPIP_ND6_QUEUEING
   /** Pointer to queue of pending outgoing packets on this entry. */
 	struct nd6_q_entry *q;
-#else				/* DPIP_ND6_QUEUEING */
-  /** Pointer to a single pending outgoing packet on this entry. */
-	struct rte_mbuf *q;
-#endif				/* DPIP_ND6_QUEUEING */
 	u8_t state;
 	u8_t isrouter;
 	union {
-		u32_t reachable_time;	/* in seconds */
+		u32_t reachable_time;	/* in milliseconds */
 		u32_t delay_time;	/* ticks (ND6_TMR_INTERVAL) */
 		u32_t probes_sent;
-		u32_t stale_time;	/* ticks (ND6_TMR_INTERVAL) */
 	} counter;
 };
 
 struct nd6_destination_cache_entry {
 	ip6_addr_t destination_addr;
 	ip6_addr_t next_hop_addr;
-	u16_t pmtu;
+	struct netif *netif;	/* the link the next hop is on: an entry per route */
+	u16_t pmtu;		/* 0: the link's */
 	u8_t cached_neighbor_idx;
 	u32_t age;
+	u32_t pmtu_age;		/* ms since a Packet Too Big lowered pmtu; 0: it did not */
 };
 
 struct nd6_prefix_list_entry {
@@ -104,7 +98,6 @@ struct nd6_prefix_list_entry {
 struct nd6_router_list_entry {
 	struct nd6_neighbor_cache_entry *neighbor_entry;
 	u32_t invalidation_timer;	/* in seconds */
-	u8_t flags;
 };
 
 enum nd6_neighbor_cache_entry_state {
@@ -120,16 +113,8 @@ enum nd6_neighbor_cache_entry_state {
 
 #define ND6_2HRS 7200		/* two hours, expressed in number of seconds */
 
-/* Router tables. */
-/* @todo make these static? and entries accessible through API? */
-extern struct nd6_neighbor_cache_entry neighbor_cache[];
-extern struct nd6_destination_cache_entry destination_cache[];
-extern struct nd6_prefix_list_entry prefix_list[];
-extern struct nd6_router_list_entry default_router_list[];
-
-/* Default values, can be updated by a RA message. */
-extern u32_t reachable_time;
-extern u32_t retrans_timer;
+/* nd6.c's, for the unit tests to look at */
+extern __thread struct nd6_neighbor_cache_entry neighbor_cache[];
 
 #ifdef __cplusplus
 }

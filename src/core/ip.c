@@ -33,8 +33,136 @@
 #include "dpip/opt.h"
 #include "dpip/ip_addr.h"
 #include "dpip/ip.h"
+#include "dpip/udp.h"
+#include "dpip/prot/ip.h"
+#include "dpip/prot/ip6.h"
+#include "dpip/inet_chksum.h"
+
+#include <rte_cycles.h>
+#include <rte_ip.h>
+#include <rte_tcp.h>
+#include <rte_udp.h>
+#include <stddef.h>
+#include <string.h>
 
 const ip_addr_t ip_addr_any_type = IPADDR_ANY_TYPE_INIT;
+
+static __thread const struct ip_data *current_input;
+
+const struct ip_data *ip_current_input(void)
+{
+	return current_input;
+}
+
+void ip_set_current_input(const struct ip_data *ipd)
+{
+	current_input = ipd;
+}
+
+static __thread unsigned icmp_error_rate, icmp_error_tokens;	/* set in ip_init */
+static __thread uint64_t icmp_error_last;
+
+void ip_icmp_error_rate_set(unsigned per_second)
+{
+	icmp_error_rate = icmp_error_tokens = per_second;
+	icmp_error_last = rte_get_timer_cycles();
+}
+
+int ip_icmp_error_allowed(void)
+{
+	uint64_t now = rte_get_timer_cycles(), hz = rte_get_timer_hz();
+
+	if (icmp_error_rate == 0)
+		return 1;
+	if (now - icmp_error_last >= hz / icmp_error_rate) {
+		uint64_t refill = (now - icmp_error_last) * icmp_error_rate / hz;
+
+		icmp_error_tokens = (unsigned)RTE_MIN((uint64_t)icmp_error_rate,
+						      icmp_error_tokens + refill);
+		icmp_error_last = now;
+	}
+	if (icmp_error_tokens == 0)
+		return 0;
+	icmp_error_tokens--;
+	return 1;
+}
+
+void ip_init(void)
+{
+	ip_icmp_error_rate_set(ICMP_ERROR_RATE);
+}
+
+void ip_tx_cksum_l4(struct netif *netif, struct rte_mbuf *p, u8_t proto, u16_t l4_len)
+{
+	p->ol_flags &= ~RTE_MBUF_F_TX_L4_MASK;
+	if (proto == IP_PROTO_TCP &&
+	    !NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_TCP))
+		p->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
+	else if (proto == IP_PROTO_UDP &&
+		 !NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_UDP))
+		p->ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM;
+	else
+		return;
+	p->l4_len = l4_len;
+}
+
+void ip_tx_cksum_prepare(struct netif *netif, struct rte_mbuf *p, u16_t hlen,
+			 int v6, int fragmenting)
+{
+	uint64_t l4 = p->ol_flags & RTE_MBUF_F_TX_L4_MASK;
+	void *iph = rte_pktmbuf_mtod(p, void *);
+	rte_be16_t *cksum;
+
+	p->ol_flags &= ~(RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IPV6 |
+			 RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_L4_MASK);
+	p->l3_len = hlen;
+	/* fragments get their own headers, each summed as it is made */
+	if (!v6 && !fragmenting &&
+	    !NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_IP))
+		p->ol_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
+	if (l4 == 0)
+		return;
+	if (rte_pktmbuf_data_len(p) < hlen + p->l4_len)
+		fragmenting = 1;	/* headers split: no device takes that */
+	cksum = (rte_be16_t *)((u8_t *)iph + hlen +
+			       (l4 == RTE_MBUF_F_TX_TCP_CKSUM ?
+				offsetof(struct rte_tcp_hdr, cksum) :
+				offsetof(struct rte_udp_hdr, dgram_cksum)));
+	if (fragmenting) {
+		/* ours, not rte_ipv4/6_udptcp_cksum_mbuf(): DPDK 24.11 drops
+		   carries at a segment boundary of odd offset */
+		u8_t proto = l4 == RTE_MBUF_F_TX_TCP_CKSUM ? IP_PROTO_TCP : IP_PROTO_UDP;
+		ip_addr_t src, dst;
+		u16_t c;
+
+		if (v6) {
+			ip_addr_copy_from_ip6_packed(src, IP6HDR_SRC((struct dpip_ip6_hdr *)iph));
+			ip_addr_copy_from_ip6_packed(dst, IP6HDR_DEST((struct dpip_ip6_hdr *)iph));
+		} else {
+			ip_addr_set_ip4_u32_val(src, ((struct rte_ipv4_hdr *)iph)->src_addr);
+			ip_addr_set_ip4_u32_val(dst, ((struct rte_ipv4_hdr *)iph)->dst_addr);
+		}
+		*cksum = 0;
+		rte_pktmbuf_adj(p, hlen);
+		c = ip_chksum_pseudo(p, proto, (u16_t)rte_pktmbuf_pkt_len(p), &src, &dst);
+		rte_pktmbuf_prepend(p, hlen);
+		*cksum = (proto == IP_PROTO_UDP && c == 0) ? 0xffff : c;
+		return;
+	}
+	p->ol_flags |= l4 | (v6 ? RTE_MBUF_F_TX_IPV6 : RTE_MBUF_F_TX_IPV4);
+	*cksum = v6 ? rte_ipv6_phdr_cksum(iph, p->ol_flags) :
+		      rte_ipv4_phdr_cksum(iph, p->ol_flags);
+}
+
+void ip_icmp_unreach(const ip_addr_t *local, u16_t local_port,
+		     const ip_addr_t *remote, u16_t remote_port, u8_t proto,
+		     u32_t seq, int hard)
+{
+	(void)seq;
+	(void)hard;
+	if (proto == IP_PROTO_UDP)
+		udp_icmp_unreach(local, local_port, remote, remote_port);
+}
 
 /**
  * @ingroup ipaddr
@@ -90,44 +218,28 @@ char *ipaddr_ntoa_r(const ip_addr_t *addr, char *buf, int buflen)
  */
 int ipaddr_aton(const char *cp, ip_addr_t *addr)
 {
-	if (cp != NULL) {
-		const char *c;
-		for (c = cp; *c != 0; c++) {
-			if (*c == ':') {
-				/* contains a colon: IPv6 address */
-				if (addr) {
-					IP_SET_TYPE_VAL(*addr, IPADDR_TYPE_V6);
-				}
-				return ip6addr_aton(cp, ip_2_ip6(addr));
-			} else if (*c == '.') {
-				/* contains a dot: IPv4 address */
-				break;
-			}
-		}
-		/* call ip4addr_aton as fallback or if IPv4 was found */
-		if (addr) {
-			IP_SET_TYPE_VAL(*addr, IPADDR_TYPE_V4);
-		}
-		return ip4addr_aton(cp, ip_2_ip4(addr));
+	if (cp == NULL)
+		return 0;
+	if (strchr(cp, ':') != NULL) {
+		if (addr)
+			IP_SET_TYPE_VAL(*addr, IPADDR_TYPE_V6);
+		return ip6addr_aton(cp, ip_2_ip6(addr));
 	}
-	return 0;
+	if (addr)
+		IP_SET_TYPE_VAL(*addr, IPADDR_TYPE_V4);
+	return ip4addr_aton(cp, ip_2_ip4(addr));
 }
 
 /**
- * @ingroup dpip_nosys
  * If both IP versions are enabled, this function can dispatch packets to the correct one.
- * Don't call directly, pass to netif_add() and call netif->input().
  */
 err_t ip_input(struct rte_mbuf *p, struct netif *inp)
 {
-	if (p != NULL) {
-		DPIP_DEBUGF(IP_DEBUG,
-			    ("IP_HDR_GET_VERSION %d\n",
-			     IP_HDR_GET_VERSION(rte_pktmbuf_mtod(p, u8_t *))));
-		if (IP_HDR_GET_VERSION(rte_pktmbuf_mtod(p, u8_t *)) == 6) {
-			return ip6_input(p, inp);
-		}
-		return ip4_input(p, inp);
+	DPIP_DEBUGF(IP_DEBUG,
+		    ("IP_HDR_GET_VERSION %d\n",
+		     IP_HDR_GET_VERSION(rte_pktmbuf_mtod(p, u8_t *))));
+	if (IP_HDR_GET_VERSION(rte_pktmbuf_mtod(p, u8_t *)) == 6) {
+		return ip6_input(p, inp);
 	}
-	return ERR_VAL;
+	return ip4_input(p, inp);
 }

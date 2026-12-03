@@ -88,23 +88,13 @@ typedef enum {
 	ERR_ARG = -16
 } err_enum_t;
 
-/** Define DPIP_ERR_T in cc.h if you want to use
- *  a different type for your platform (must be signed). */
-#ifdef DPIP_ERR_T
-typedef DPIP_ERR_T err_t;
-#else				/* DPIP_ERR_T */
 typedef s8_t err_t;
-#endif				/* DPIP_ERR_T */
 
 /**
  * @}
  */
 
-#ifdef DPIP_DEBUG
 extern const char *dpip_strerr(err_t err);
-#else
-#define dpip_strerr(x) ""
-#endif				/* DPIP_DEBUG */
 
 #ifdef __cplusplus
 }
