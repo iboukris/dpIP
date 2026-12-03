@@ -62,9 +62,14 @@ $(UNIT_BIN): $(UNIT_OBJS) $(LIB)
 
 .PHONY: test
 test: all
-	@mkdir -p $(TOP)/tests/temp
+	@if [ -d $(TOP)/tests/temp3 ]; then rm -rf $(TOP)/tests/temp3; fi; \
+	if [ -d $(TOP)/tests/temp2 ]; then mv $(TOP)/tests/temp2 $(TOP)/tests/temp3; fi; \
+	if [ -d $(TOP)/tests/temp1 ]; then mv $(TOP)/tests/temp1 $(TOP)/tests/temp2; fi; \
+	if [ -d $(TOP)/tests/temp ]; then mv $(TOP)/tests/temp $(TOP)/tests/temp1; fi; \
+	mkdir -p $(TOP)/tests/temp
 	$(UNIT_BIN) --no-pci --no-huge --no-shconf -l 0,1 --log-level=dpip:debug \
 		2> $(TOP)/tests/temp/unit-tests.log
+	@BUILD=$(BUILD) bash $(TOP)/tests/run.sh
 
 # make install BUILD=release [PREFIX=/usr/local] [DESTDIR=]: the library,
 # its headers and a pkg-config file.  Not the default build's library:

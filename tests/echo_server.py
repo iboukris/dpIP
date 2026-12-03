@@ -1,65 +1,44 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+"""Backend echo server used behind dpip's TCP/UDP proxies.
 
-import argparse, socket, os
+TCP: read a connection to EOF, then send everything back and close.
+UDP: send each datagram back to its sender.
+"""
 
-BUFFER_MAX_SIZE = 66000
-
-def listen_tcp(address, port):
-  sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-  sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-  sock.bind((address, port))
-  sock.listen(1)
-
-  while True:
-    data = b""
-    conn, addr = sock.accept()
-    print(f"Connection address: {addr}")
-
-    while len(data) < BUFFER_MAX_SIZE:
-      chunk = conn.recv(BUFFER_MAX_SIZE - len(data))
-      if not chunk:
-        # Our read-end has shutdown
-        print("received zero chunk")
-        break
-      print("received data chunk of size:", len(chunk))
-      data += chunk
-
-    while len(data) > 0:
-      sent = conn.send(data)
-      data = data[sent:]
-
-    conn.close()
-
-def listen_udp(address, port):
-  sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-  sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-  sock.bind((address, port))
-
-  while True:
-    data, addr = sock.recvfrom(BUFFER_MAX_SIZE)
-    print("received connection from: ", addr)
-    if not data:
-      print("received zero bytes")
-      continue
-    print("received data of size:", len(data), "\n")
-
-    if len(data) != sock.sendto(data, addr):
-      print("failed to resend data")
+import argparse
+import socket
 
 
-def parse_args():
-  parser = argparse.ArgumentParser(description='Echo server over TCP/UDP')
-  parser.add_argument('--tcp', default=False, action='store_true', help = "Listen TCP (default is UDP)")
-  parser.add_argument('--address', default = 'localhost', help = "Address to listen")
-  parser.add_argument('--port', default = 7070, type=int, help = "Port to use")
-  return vars(parser.parse_args())
+def serve_tcp(address, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((address, port))
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        data = bytearray()
+        while True:
+            chunk = conn.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        conn.sendall(data)
+        conn.close()
 
 
-if __name__ == '__main__':
-  args = parse_args()
+def serve_udp(address, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((address, port))
+    while True:
+        data, addr = sock.recvfrom(65535)
+        sock.sendto(data, addr)
 
-  if args['tcp']:
-    listen_tcp(args['address'], args['port'])
-  else:
-    listen_udp(args['address'], args['port'])
 
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tcp", action="store_true", help="TCP (default UDP)")
+    ap.add_argument("--address", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=7070)
+    a = ap.parse_args()
+    (serve_tcp if a.tcp else serve_udp)(a.address, a.port)
