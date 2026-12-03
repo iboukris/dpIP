@@ -1,65 +1,213 @@
-- add checksum offload with config, and test both scenarios.
+# TODO — dpIP
 
-- change global variables to per-lcore, and initialize with init functions.
+What is next, the known limits, where the stack departs from the RFCs, and the design decisions.
+README describes the stack; CONFORMANCE.md is the RFC review.
 
-- add multi-process and multi-core tests using symetric rss.
+## Next
 
-- add zero copy API and excercise all scenarios, http, echo and proxy.
+Timers, in order of value:
 
-- cleanup pbuf_alloc and reference (rework tcp-segmentation).
+- RTO, persist and keepalive on a dpip_timer per connection instead of the 500 ms tick that walks
+  every pcb. The rest of that walk has to move with them: delayed ACKs, the FIN-WAIT-2, SYN-RCVD and
+  TIME-WAIT timeouts, the poll callback. The unit tests drive time by calling tcp_slowtmr(), so they
+  first need a clock they can move forward. The 1 s RTO floor could then drop to Linux's 200 ms.
+- Re-arm lazily. The RACK/TLP timer is moved on almost every ACK, and each move sifts the heap. Keep
+  the deadline in the timer and touch the heap only when it moves earlier; a timer that comes up
+  early goes back in at its deadline. A stop that leaves the entry in the heap, as Linux does, saves
+  the removal too.
+- Keep the expiry in the heap array, so that sifting compares without reading the timers inside the
+  pcbs. Four children per node would halve the depth.
+- The heap array comes from realloc(), not from config.allocator.
 
-- change example code to use use dpdk's TX buffer API.
+TCP:
 
-- rework the build system, use meson, produce lib and executable.
+- ECN (RFC 3168, then AccECN, RFC 9768). netem's "ecn" option marks instead of dropping, so the test
+  is ready-made.
+- PAWS (RFC 7323 5): timestamps are negotiated and echoed, but old duplicates are not rejected by
+  them.
+- BBR v1 lacks what Linux added later: long-term bandwidth for policers and ACK aggregation
+  headroom. BBRv3 would need a per-lost-segment hook and a larger private area (192 bytes now).
+- During a recovery RACK walks the unacked list on every ACK, and tcp_sack_mark() walks it from the
+  head to the highest SACK block. Linux skips ahead in a send-ordered structure.
+- Out-of-order insertion in tcp_receive() is still lwIP's 300-line case analysis. One sorted insert
+  with a trim at each end would do.
 
-- add dpip prefix to all public API and macros.
+IP, ND and UDP:
 
-- rework the config struct (timeouts, pool sizes, ip-fwd, hw-offload).
+- UDP finds its pcb and a free port by walking the pcb list. A table keyed by local port, as TCP
+  has, is about 100 lines.
+- ip4_input walks the netifs for a directed-broadcast source on every packet, and ethernet_input
+  walks them for the VLAN of every tagged frame.
+- Neighbor Advertisements and unicast probes go through next-hop determination, so a solicitor
+  outside our prefixes is answered through the default router or not at all. Linux answers on the
+  link the solicitation came from.
+- The RA of a fourth router (DPIP_ND6_NUM_ROUTERS is 3) is dropped whole, with its prefixes and MTU.
+- With more than one netif, a reassembly timeout sends no Time Exceeded to a link-local source: no
+  zone is kept for it.
+- Reassembly, DPDK 24.11: the table refuses a fragment when its two hash buckets (8 slots) are full,
+  and the hash is not seeded before DPDK 26.07, so forged fragments can block the reassembly of a
+  known flow. Entries the library expires on its own get no Time Exceeded; only the 1 s timer sends
+  it.
 
-- add config file using rte_cfgfile API to initialize the config struct.
+## Known limits of dpip_app
 
-- add dedicated mempools for headers and external buffers.
+It is the test tool, not the stack.
 
-- change link-lists logic to priority queues for effciency.
+- One mbuf pool serves RX, the stack's output and tcp_write()'s copies. About a dozen echo clients
+  that write and never read empty a 12288-mbuf pool (each may hold 1 MB pending, a receive window
+  and a send buffer), and RX stops for everybody until they go. The proxy (about 17 clients) and the
+  HTTP server (about 68 zero-window readers) are bounded the same way. A connection limit per server
+  or a separate RX pool would fix it.
+- max_control_blocks is one cap for every class. A SYN flood at the cap leaves no control block for
+  TCP segments, so established connections cannot write until it ends. They are not evicted, and the
+  HTTP server retries from its poll timer.
 
-- change pcb lookup to use RTE hash-tables (with option to use rss hash).
+## Limits (by design)
 
-- rework TCP timers to have a per PCB rte_timer and avoid list walk.
+- Reassembly takes at most 8 fragments per datagram (RTE_LIBRTE_IP_FRAG_MAX_FRAG, a DPDK build
+  constant): about 11.8 KB over IPv4 and 11.5 KB over IPv6 at a 1500 MTU. IPv6 needs the fragment
+  header right after the base header. No fragment is held while the mbuf pool is below an eighth
+  free, and a full table drops its oldest datagram for a new one, without Time Exceeded.
+- Weak host model, as Linux by default: a packet for any local address is accepted on any netif that
+  is up. Replies follow the route, except that an ICMP echo reply leaves by the netif the request
+  came in on, and an ICMPv6 error by the one that accepted the packet. Sending is the same: a UDP
+  pcb bound to one netif's address may send through another.
+- No IGMP or MLD. IPv4 multicast to an up netif is handed up unfiltered; IPv6 accepts only all-nodes
+  and solicited-node, and netif_add_ethdev() turns on all-multicast reception for them. IPv4 options
+  are skipped, not interpreted.
+- IPv4 has one gateway per interface and no route cache: Redirects are ignored, there is no
+  dead-gateway detection, and TCP gives IP no advice. IPv6 routes through the routers that RAs
+  announce (3 at most) and through ND's destination cache, which Redirects update. A router that
+  stops answering probes, or advertises as a host, loses its destinations to another listed router.
+- The ARP table and ND6's neighbor and destination caches are arrays of 64 entries (127 at most),
+  searched linearly. Past that many peers, ARP recycles the oldest stable entry before a pending
+  one, never the gateway's; ND6 recycles a stale or reachable neighbor before an incomplete one,
+  never a router. Once half the table is incomplete only those are recycled, so a scan of an on-link
+  prefix cannot push out every known neighbor (RFC 6583). A destination takes one entry per netif it
+  is reached through, and a lowered path MTU lives in that entry; a Packet Too Big for a destination
+  that is not cached is dropped.
+- One instance per port or VF. An instance takes the port's one MAC address, and the NIC picks the
+  queue a frame arrives on, so with two instances on one port ARP, ND and replies would reach the
+  wrong one. Steering an instance's addresses to its queue (rte_flow) is up to the application.
 
-- investigate time management and use rte_rdtsc() instead.
+## Deviations from the RFCs
 
-- rework netif API to read dpdk device info transparently.
+The CONFORMANCE.md rows that are not Met, and why:
 
-- on RX avoid modifiying the headers while proccesing (dpip_ntohs).
+- RFC 1122 3.3.1.2, 3.3.1.4, 3.3.1.5, 3.2.2.2 and RFC 9293 MUST-20(a): one IPv4 gateway per
+  interface and no route cache, so no multiple default gateways, no dead-gateway detection,
+  Redirects ignored, no negative advice from TCP.
+- RFC 1122 4.1.3.3: an ICMP error reaches a UDP pcb only when it is connected, as on Linux without
+  IP_RECVERR.
+- RFC 9293 MUST-8: the ISN is random (RFC 6528's unpredictability), not clock-driven.
+- RFC 9293 MUST-13: TIME-WAIT lasts 2 x TCP_MSL = 120 s, the common practice.
+- RFC 9293 MUST-21: the retransmission limits (TCP_MAXRTX, TCP_SYNMAXRTX) are compile-time, not per
+  connection.
+- RFC 4862 5.4: static IPv6 addresses skip DAD and are preferred at once, as `ip addr add ...
+  nodad`. Link-local and SLAAC addresses run it.
 
-- rework tcp-timestamps, and make use of them for RTT estimations.
+Not applicable, outside the scope: IP options, source routes, IGMP/MLD, TCP urgent data, well-known
+ports, PAWS, an IPv6 fragment header behind other per-fragment headers.
 
-- cleanup ifdefs as much as possible (opt.h, use config for some).
+## Out of scope
 
-- rework logs to properly use rte_log() API, ideally with levels.
+Each would widen the stack for a workload nobody has measured yet. Add one only with a workload that
+shows the need.
 
-- provide telemetry access to netif config (ip, routes).
+- Zero-copy TX (a tcp_write() that takes the caller's mbuf).
+- A config file for dpip_app instead of environment variables.
 
-- provide telemetry access to dpid stats (max-lcores).
+## Decisions
 
-- use dpdk API for sys utils (sys_now(), rand(), etc).
+Structure:
 
-- switch IP address structs and parsing to use sockaddr_in instead.
+- One instance per lcore through __thread globals, not a context argument: the lwIP API stays as it
+  is. A second dpip_init() on an lcore returns -EBUSY until dpip_fini().
+- Settings belong to the instance and start from their defaults at dpip_init(): forwarding, the ICMP
+  error rate, the default congestion control, and what RAs taught ND6. Congestion controls
+  registered on the lcore stay registered.
+- The stack builds as libdpip.a and libdpip.so from one set of objects. The static library is the
+  main target: dpip_app and the unit tests link it, and so does an application that uses libdpip.pc;
+  -ldpip gets the shared one. No ABI promise before 1.0.
+- Two build modes, and both must pass the suite: the sanitizer build (ASan, UBSan, any report fatal,
+  DPIP_DEBUG_INVARIANTS) and BUILD=release (-O2, fortify, stack protector).
+- No code formatter. Files that came from lwIP keep lwIP's layout, new ones use kernel style.
+- Performance is recorded on every run, not gated: the numbers depend on the machine's load.
+  DPIP_MIN_MBPS and DPIP_MAX_RTT_US turn them into limits on a quiet machine.
 
-- use dpdk's protocols structures instead of own (arp, ip, tcp, etc).
+Timers and memory:
 
-- add back missing protocols, such as: udp, raw, dhcp, dns, etc.
+- Timers are the stack's own per-lcore binary heap (timeouts.c), not rte_timer: no lock, nothing
+  shared between lcores. rte_timer also marks every expired timer as running before it calls the
+  first, so a callback cannot stop another timer due in the same pass; the TCP tick frees
+  connections whose pacing or RACK timer may be due, and that was a use after free. The heap pops
+  one timer at a time, so stops and re-arms from callbacks take effect at once. Periodic timers
+  re-arm from when they ran, so a stalled poll loop does not replay missed ticks back to back.
+- Nothing is preallocated per connection. dpip_app caps control blocks (DPIP_MAX_PCBS, 16384 by
+  default, 4096 under the tests), and the stack keeps at most TCP_SYN_RCVD_MAX (1024) connections
+  half-open, on a FIFO. Past either limit it recycles a connection that is closing (the oldest in
+  TIME-WAIT, LAST-ACK, then CLOSING), then the oldest half-open one, never the pcb whose input is
+  running and never an established connection. lwIP's priority-based eviction is gone. There are no
+  SYN cookies: a spoofed flood costs other new connections a retry at worst.
+- DPIP_RAND() takes 64 values per lcore from one getrandom(2) call. It feeds ISNs, the IPv4
+  Identification, IPv6 fragment IDs, ephemeral port starts and hash seeds. rte_rand is a linear LFSR
+  whose outputs predict the next ones.
 
-- add back frag/reass code using dpdk API instead.
+IP and link:
 
-- change to a single event callback api with event type for simplicity.
+- Fragmentation and reassembly use librte_ip_frag instead of a port of lwIP's. The 8-fragment and
+  IPv6 header-order limits are the price.
+- A VLAN is a child netif: ethernet_input and ethernet_output handle the tag, and the IP layer does
+  not know about it. The weak host model follows from that.
+- Received IPv4, ICMP, ICMPv6, TCP and UDP checksums are always verified, unless the NIC's RX
+  verdict decided. ICMP, ICMPv6 and ND checksums are always computed, since no device offloads them.
+  chksum_flags says which of the IPv4, TCP and UDP sums the device computes on transmit. A packet
+  the device typed as a tunnel is summed in software, because its verdicts are about the inner
+  headers. A forwarded packet whose TCP or UDP checksum the receiving device left undone (virtio,
+  from a guest that offloads) has it completed on the way out.
+- With forwarding on, a Redirect is ignored (RFC 4861 8.2), but Router Advertisements are still
+  taken: they are the only source of an IPv6 default router and of on-link prefixes (Linux's
+  accept_ra=2).
+- UDP: the length field bounds the datagram. A zero checksum means "none" over IPv4 and is invalid
+  over IPv6 (RFC 8200).
+- The UDP proxy in dpip_app bounds its flows (2 s, 1024 of them), since a lost reply would otherwise
+  leak a pcb and a port.
 
-- bring back loop-if support, by allowing direct feeding to the stack.
+TCP:
 
-- add modular congestion-control algorithms, and add new modern ones.
-
-- implement pmtud using DPIP_IP_DF for IPv4 (partially done in IPv6).
-
-- investigate pkt-type parsing with dpdk (hw/sw), see:
-  rte_net_get_ptype(), rte_eth_dev_get_supported_ptypes()
-
+- Connections are found by 4-tuple (zones included) in an rte_hash per list (active, TIME-WAIT). The
+  hash is jhash with a random seed per table, since CRC is linear and colliding 4-tuples could be
+  computed. Buckets are extendable; a pcb beyond TCP_PCB_HASH_ENTRIES is counted and found by
+  walking the list, so a full table degrades instead of failing. A 4-tuple lives on one netif: a
+  segment for it on another netif is dropped, not handed to a listener.
+- TCP_WND and TCP_SND_BUF are 256 KB and the window scale is 4, because a window caps a connection
+  at window/RTT (64 KB is 3 MB/s at 20 ms). The scaled window field counts 16-byte units, so the
+  announced edge is rounded up while the window has room and down only when a stalled reader leaves
+  less; nothing announced is ever refused (RFC 7323 2.4).
+- tcp_write() merges small writes into the tailroom of the last unsent mbuf instead of chaining one
+  mbuf per write, but never into a segment that was already sent and requeued.
+- A segment the driver still references is retransmitted from a private copy, instead of being
+  skipped until a later timer as in lwIP. Likewise a UDP or RAW mbuf that is sent again while the
+  driver holds it, or an rte_pktmbuf_clone() of one, is refused with ERR_VAL before anything is
+  written into it.
+- A connection the application has closed is the stack's to end, since nobody else can abort it.
+  FIN-WAIT-1, CLOSING and LAST-ACK end 2 MSL after the close or after the last ACK that covered an
+  MSS; FIN-WAIT-2 ends 20 s after it is entered, as Linux bounds orphans. Otherwise a peer that
+  keeps its window closed while ACKing the probes would hold one for good (RFC 6429 allows that).
+- Congestion control is an ops table modelled on Linux's tcp_congestion_ops. The stack detects loss,
+  counts the pipe and runs recovery (PRR); the algorithm grows the window on ACKs and names the
+  ssthresh on a loss, or, with cong_control (BBR), owns the window and the pacing rate. Its state is
+  inline in the pcb (192 bytes). Built in: reno, cubic (the default, as in Linux), bbr.
+- Loss detection is RACK-TLP with SACK, as RFC 8985 requires, and NewReno with early retransmit
+  without it, never a probe. The congestion window bounds the bytes in flight, not the sequence
+  span, so SACKed data does not hold the sender back. The pipe and the SACKed count are counters,
+  checked against a walk under DPIP_DEBUG_INVARIANTS. One dpip_timer per connection serves both the
+  reordering timeout and the probe.
+- Pacing is done by the stack, since DPDK has no qdisc: an earliest departure time per connection, a
+  quantum of about 1 ms sent at once (at least two segments, at most 64 KB), and a dpip_timer for
+  the rest. A booked gap is at most one second, since nothing recomputes it when the rate changes.
+  The window grows only while it is used (RFC 7661).
+- The RTO doubles at each timeout and comes back only with an RTT sample (RFC 6298 5), which the ACK
+  of a resent segment does not bring. ssthresh falls only on the first RTO of an episode (RFC 5681
+  3.1), and a timeout in fast recovery continues that episode. A send the IP layer refused is not a
+  transmission: nothing is recorded and the timer retries it.
